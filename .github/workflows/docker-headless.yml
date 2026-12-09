@@ -99,9 +99,10 @@ jobs:
             sleep 1
           done
 
-          curl -sf http://127.0.0.1:15075/api/health | grep -q '"status": "ok"'
-          curl -sf http://127.0.0.1:15075/openapi.json | grep -q 'March7thAssistant Headless Cloud API'
-          curl -sf -H "Authorization: Bearer ci-smoke-token" http://127.0.0.1:15075/api/tasks | grep -q '"daily"'
+          curl -sf http://127.0.0.1:15075/api/health | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['success'] and d['data']['status']=='ok', d"
+          curl -sf http://127.0.0.1:15075/openapi.json | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'March7thAssistant Headless Cloud API' in d['info']['title'], d"
+          curl -sf -H "Authorization: Bearer ci-smoke-token" http://127.0.0.1:15075/api/tasks | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['success'] and any(t['id']=='daily' for t in d['data']), d"
+          curl -sf http://127.0.0.1:15075/ | grep -q 'March7th' || curl -sf http://127.0.0.1:15075/ | grep -q '三月七'
           docker exec m7a-smoke /usr/bin/chromium --version
           docker exec m7a-smoke /usr/bin/chromedriver --version
 

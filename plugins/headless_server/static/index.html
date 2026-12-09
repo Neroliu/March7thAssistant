@@ -1,0 +1,794 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>三月七小助手 · Headless 云游戏控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --elevated: #1e293b;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 700; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
+    .badge.warn { color: var(--warn); border-color: rgba(251,191,36,.4); }
+    .badge.err { color: var(--err); border-color: rgba(248,113,113,.4); }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    input, select, textarea {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    button {
+      background: var(--elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: .15s;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #082f49; border-color: var(--accent); font-weight: 600; }
+    button.ok { background: var(--ok); color: #052e16; border-color: var(--ok); font-weight: 600; }
+    button.danger { background: rgba(248,113,113,.15); color: var(--err); border-color: rgba(248,113,113,.4); }
+    main {
+      display: grid;
+      grid-template-columns: minmax(360px, 1.2fr) minmax(360px, 1fr);
+      gap: 14px;
+      padding: 14px 18px;
+      max-width: 1680px;
+      margin: 0 auto;
+    }
+    @media (max-width: 1080px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .preview-box {
+      position: relative;
+      background: #020617;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      aspect-ratio: 16 / 9;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+    .preview-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      cursor: crosshair;
+      display: block;
+    }
+    .preview-placeholder { color: var(--muted); text-align: center; padding: 24px; }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap; }
+    .tabs button.active { background: rgba(56,189,248,.16); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .panel { display: none; flex-direction: column; gap: 10px; }
+    .panel.active { display: flex; }
+    .task-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 8px; max-height: 290px; overflow-y: auto; }
+    .task-item {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .task-item .title { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; }
+    .task-item .desc { font-size: 11px; color: var(--muted); line-height: 1.35; }
+    .qr-wrap { display: flex; align-items: center; gap: 14px; background: var(--elevated); padding: 12px; border-radius: 10px; }
+    .qr-wrap img { width: 148px; height: 148px; background: #fff; border-radius: 8px; padding: 6px; object-fit: contain; }
+    .log-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      height: 360px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .log-ERROR { color: var(--err); }
+    .log-WARNING { color: var(--warn); }
+    .log-DEBUG { color: #64748b; }
+    .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+    .kv-item { background: var(--elevated); border-radius: 8px; padding: 8px 10px; }
+    .kv-item .k { font-size: 11px; color: var(--muted); }
+    .kv-item .v { font-weight: 600; margin-top: 2px; font-family: ui-monospace, monospace; }
+    .cfg-list { display: flex; flex-direction: column; gap: 8px; max-height: 340px; overflow-y: auto; }
+    .cfg-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: var(--elevated); padding: 8px 10px; border-radius: 8px; }
+    .cfg-row label { flex: 1; font-size: 12px; }
+    .cfg-row small { display: block; color: var(--muted); font-family: monospace; font-size: 11px; }
+    #toast {
+      position: fixed; right: 16px; bottom: 16px; max-width: 380px;
+      background: #0f172a; border: 1px solid var(--accent); color: var(--text);
+      padding: 10px 14px; border-radius: 10px; display: none; z-index: 99;
+      box-shadow: 0 10px 30px rgba(0,0,0,.45);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>三月七小助手 · Headless Cloud</h1>
+      <span id="badgeVer" class="badge">v-</span>
+      <span id="badgeCdp" class="badge">独立模式</span>
+      <span id="badgeCloud" class="badge">云游戏未连接</span>
+      <span id="badgeTask" class="badge">任务空闲</span>
+    </div>
+    <div class="toolbar">
+      <input id="tokenInput" type="password" placeholder="Access Token (可选)" style="width:170px" />
+      <button onclick="saveToken()">校验令牌</button>
+      <button onclick="refreshAll()">刷新状态</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Left: Live Preview + Interactive CDP Controls -->
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="row">
+          <button class="ok" onclick="startBrowser()">启动/连接浏览器</button>
+          <button onclick="enterGame()">进入云游戏</button>
+          <button onclick="reloadCloud()">刷新页面</button>
+          <button class="danger" onclick="stopBrowser()">离开/断开</button>
+        </div>
+        <label class="row" style="font-size:12px; color:var(--muted); cursor:pointer;">
+          <input id="autoPreview" type="checkbox" checked /> 自动预览 (2s)
+        </label>
+      </div>
+
+      <div class="preview-box" id="previewBox">
+        <img id="previewImg" alt="Cloud HSR Preview" style="display:none" />
+        <div id="previewEmpty" class="preview-placeholder">
+          点击「启动/连接浏览器」后将显示 1920×1080 云·星穹铁道实时画面。<br />
+          支持直接在画面上左键点击或按住拖动（可用于滑块验证与手动操作）。
+        </div>
+      </div>
+
+      <div class="row">
+        <input id="typeInput" placeholder="向云游戏发送文本..." style="flex:1; min-width:160px" />
+        <button onclick="sendText()">输入文本</button>
+        <button onclick="sendKey('Enter')">Enter</button>
+        <button onclick="sendKey('Esc')">Esc</button>
+        <button onclick="sendKey('Space')">Space</button>
+        <button onclick="refreshPreview(true)">手动截屏</button>
+      </div>
+
+      <div class="kv">
+        <div class="kv-item"><div class="k">云游戏阶段</div><div id="kvState" class="v">-</div></div>
+        <div class="kv-item"><div class="k">登录状态 / AID</div><div id="kvLogin" class="v">-</div></div>
+        <div class="kv-item"><div class="k">剩余时长 (免费/付费)</div><div id="kvTime" class="v">-</div></div>
+        <div class="kv-item"><div class="k">当前任务 / 耗时</div><div id="kvTask" class="v">-</div></div>
+      </div>
+    </section>
+
+    <!-- Right: Tabs -->
+    <section class="card">
+      <div class="tabs">
+        <button class="active" data-tab="login" onclick="switchTab('login', this)">扫码 / 登录</button>
+        <button data-tab="tasks" onclick="switchTab('tasks', this)">任务执行</button>
+        <button data-tab="config" onclick="switchTab('config', this)">任务配置</button>
+        <button data-tab="settings" onclick="switchTab('settings', this)">定时 / 设置</button>
+        <button data-tab="logs" onclick="switchTab('logs', this)">实时日志</button>
+      </div>
+
+      <!-- Tab 1: Login -->
+      <div id="tab-login" class="panel active">
+        <div class="row">
+          <input id="accountTag" value="default" placeholder="账号标签 account_tag" style="width:140px" />
+          <button class="primary" onclick="startQrLogin()">一键拉起米游社二维码</button>
+          <button onclick="refreshQr()">刷新二维码</button>
+          <button onclick="pollLoginStatus()">检查登录态</button>
+        </div>
+
+        <div class="qr-wrap">
+          <img id="qrImg" alt="米游社扫码登录" style="display:none" />
+          <div style="flex:1; display:flex; flex-direction:column; gap:6px;">
+            <div id="qrStatusText" style="font-weight:600">尚未获取二维码</div>
+            <div id="qrHintText" style="color:var(--muted); font-size:12px">
+              请使用手机「米游社 APP」扫描二维码并在手机上点击确认登录。登录态将持久化在对应 account_tag 浏览器 Profile 中。
+            </div>
+            <div id="qrLinkText" style="color:var(--accent); font-size:11px; word-break:break-all"></div>
+          </div>
+        </div>
+
+        <details>
+          <summary style="cursor:pointer; color:var(--muted)">备用：手机号短信验证码登录</summary>
+          <div class="row" style="margin-top:8px">
+            <input id="phoneInput" placeholder="手机号" style="width:150px" />
+            <button onclick="inputPhone()">1. 填手机号</button>
+            <button onclick="sendSms()">2. 获取验证码</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <input id="codeInput" placeholder="短信验证码" style="width:150px" />
+            <button onclick="inputCode()">3. 填验证码</button>
+            <button class="primary" onclick="submitLogin()">4. 提交并校验登录</button>
+          </div>
+        </details>
+      </div>
+
+      <!-- Tab 2: Tasks -->
+      <div id="tab-tasks" class="panel">
+        <div class="row">
+          <button class="primary" onclick="runSelectedTasks()">运行已选任务</button>
+          <button class="ok" onclick="runSingle('main')">完整运行 (main)</button>
+          <button onclick="pauseTask()">暂停</button>
+          <button onclick="resumeTask()">继续</button>
+          <button class="danger" onclick="stopTask()">停止任务</button>
+          <label class="row" style="font-size:12px; color:var(--muted)">
+            <input id="exitAfter" type="checkbox" checked /> 完成后离开云游戏
+          </label>
+        </div>
+        <div id="taskList" class="task-list"></div>
+        <div style="border-top:1px solid var(--border); padding-top:8px">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px">
+            <strong style="font-size:12px">近期运行记录</strong>
+            <button onclick="loadRuns()">刷新记录</button>
+          </div>
+          <div id="runsList" style="font-size:11px; color:var(--muted); max-height:110px; overflow-y:auto"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Task Config -->
+      <div id="tab-config" class="panel">
+        <div class="row">
+          <select id="cfgTaskSelect" onchange="loadTaskConfig()"></select>
+          <button class="primary" onclick="saveTaskConfig()">保存配置</button>
+          <button onclick="resetTaskConfig()">恢复默认</button>
+        </div>
+        <div id="cfgFields" class="cfg-list"></div>
+      </div>
+
+      <!-- Tab 4: Settings & Scheduler -->
+      <div id="tab-settings" class="panel">
+        <div class="cfg-row">
+          <label>启用内置每日定时任务<small>接入 CloudGameManager 时建议关闭，改由统一调度</small></label>
+          <input id="setSchedEnabled" type="checkbox" />
+        </div>
+        <div class="cfg-row">
+          <label>每日定时时间 (HH:MM)</label>
+          <input id="setSchedTime" value="05:00" style="width:100px" />
+        </div>
+        <div class="cfg-row">
+          <label>每日定时任务（逗号分隔）</label>
+          <input id="setSchedTasks" value="main" style="width:180px" />
+        </div>
+        <div class="cfg-row">
+          <label>优先使用云游戏付费时长</label>
+          <input id="setPaidTime" type="checkbox" />
+        </div>
+        <div class="row">
+          <button class="primary" onclick="saveSettings()">保存插件设置</button>
+          <button onclick="testNotify()">测试消息推送 (notify)</button>
+        </div>
+      </div>
+
+      <!-- Tab 5: Live Logs -->
+      <div id="tab-logs" class="panel">
+        <div class="row" style="justify-content:space-between">
+          <span style="color:var(--muted)">实时 SSE 日志流</span>
+          <div class="row">
+            <button onclick="connectLogs()">重连日志流</button>
+            <button onclick="clearLogs()">清屏</button>
+          </div>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <script>
+    const TOKEN_KEY = 'm7a_access_token';
+    let es = null;
+    let tasksCache = [];
+    let currentCfgSchema = null;
+    let dragStart = null;
+    let previewBusy = false;
+
+    function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+    function toast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.borderColor = isErr ? 'var(--err)' : 'var(--accent)';
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+      const tok = getToken();
+      if (tok) headers['Authorization'] = 'Bearer ' + tok;
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({ success: false, message: 'HTTP ' + res.status }));
+      if (!res.ok || data.success === false) {
+        throw new Error(data.message || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function withToken(url) {
+      const tok = getToken();
+      if (!tok) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok);
+    }
+
+    async function saveToken() {
+      localStorage.setItem(TOKEN_KEY, document.getElementById('tokenInput').value.trim());
+      try {
+        await api('/api/auth', { method: 'POST', body: JSON.stringify({ token: getToken() }) });
+        toast('令牌校验通过');
+        refreshAll();
+        connectLogs();
+      } catch (e) {
+        toast('令牌校验失败: ' + e.message, true);
+      }
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tabs button').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + id).classList.add('active');
+      if (id === 'config' && !currentCfgSchema) loadTaskConfig();
+      if (id === 'tasks') loadRuns();
+    }
+
+    async function refreshAll() {
+      try {
+        const info = (await api('/api/app/system-info')).data;
+        document.getElementById('badgeVer').textContent = 'M7A ' + (info.version || '-');
+        const cdpBadge = document.getElementById('badgeCdp');
+        cdpBadge.textContent = info.cdp_mode ? 'CDP 共享浏览器' : '独立浏览器';
+        cdpBadge.className = 'badge ' + (info.cdp_mode ? 'ok' : '');
+
+        const cloud = info.cloud || {};
+        const cBadge = document.getElementById('badgeCloud');
+        cBadge.textContent = cloud.connected ? ('云游戏: ' + cloud.state) : '云游戏未连接';
+        cBadge.className = 'badge ' + (cloud.logged_in ? 'ok' : (cloud.connected ? 'warn' : ''));
+        document.getElementById('kvState').textContent = cloud.state || 'stopped';
+        document.getElementById('kvLogin').textContent = (cloud.logged_in ? '已登录' : '未登录') + (cloud.aid ? ' / ' + cloud.aid : '');
+        const freeT = cloud.remaining_free_minutes ?? '-';
+        const paidT = cloud.remaining_paid_minutes ?? '-';
+        document.getElementById('kvTime').textContent = `${freeT}m / ${paidT}m`;
+
+        const task = info.task || {};
+        const tBadge = document.getElementById('badgeTask');
+        tBadge.textContent = task.running ? ('运行中: ' + task.current_task) : '任务空闲';
+        tBadge.className = 'badge ' + (task.running ? 'warn' : 'ok');
+        document.getElementById('kvTask').textContent = task.running
+          ? `${task.current_task} (${task.elapsed_seconds}s)`
+          : (task.last_error ? '失败: ' + task.last_error.slice(0, 28) : '空闲');
+
+        await loadTasks();
+        await loadSettings();
+      } catch (e) {
+        toast('获取状态失败: ' + e.message, true);
+      }
+    }
+
+    async function loadTasks() {
+      const list = (await api('/api/tasks')).data || [];
+      tasksCache = list;
+      const box = document.getElementById('taskList');
+      box.innerHTML = '';
+      const sel = document.getElementById('cfgTaskSelect');
+      const prevSel = sel.value || 'power';
+      sel.innerHTML = '';
+      for (const t of list) {
+        const div = document.createElement('div');
+        div.className = 'task-item';
+        div.innerHTML = `
+          <div class="title">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" class="task-chk" value="${t.id}" ${t.id === 'daily' || t.id === 'power' ? 'checked' : ''} />
+              <span>${t.name}</span>
+            </label>
+            <button style="padding:2px 8px;font-size:11px" onclick="runSingle('${t.id}')">运行</button>
+          </div>
+          <div class="desc">${t.id} · ${t.description || t.group}</div>
+        `;
+        box.appendChild(div);
+        if (t.config_count > 0) {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.textContent = `${t.name} (${t.id})`;
+          sel.appendChild(opt);
+        }
+      }
+      if (sel.querySelector(`option[value="${prevSel}"]`)) sel.value = prevSel;
+    }
+
+    async function loadRuns() {
+      try {
+        const runs = (await api('/api/runs?limit=10')).data || [];
+        const el = document.getElementById('runsList');
+        if (!runs.length) { el.textContent = '暂无运行记录'; return; }
+        el.innerHTML = runs.map(r =>
+          `<div style="padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">
+            <b>${r.run_id || '-'}</b> · ${r.task || '-'} · ${r.status || '-'} (exit=${r.exit_code ?? '-'})
+            ${r.error ? ' · ' + r.error : ''}
+          </div>`
+        ).join('');
+      } catch (_) {}
+    }
+
+    async function loadTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      try {
+        const data = (await api('/api/tasks/' + encodeURIComponent(tid) + '/config')).data;
+        currentCfgSchema = data;
+        const container = document.getElementById('cfgFields');
+        container.innerHTML = '';
+        for (const f of data.fields || []) {
+          const row = document.createElement('div');
+          row.className = 'cfg-row';
+          const lbl = document.createElement('label');
+          lbl.innerHTML = `${f.title}<small>${f.key}</small>`;
+          let input;
+          if (f.type === 'boolean') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = Boolean(f.value);
+          } else if (f.type === 'object' || f.type === 'array') {
+            input = document.createElement('input');
+            input.value = JSON.stringify(f.value ?? (f.type === 'array' ? [] : {}));
+            input.style.width = '200px';
+          } else {
+            input = document.createElement('input');
+            input.type = f.secret ? 'password' : 'text';
+            input.value = f.value ?? '';
+            input.style.width = '180px';
+          }
+          input.dataset.key = f.key;
+          input.dataset.type = f.type;
+          row.appendChild(lbl);
+          row.appendChild(input);
+          container.appendChild(row);
+        }
+      } catch (e) {
+        toast('读取任务配置失败: ' + e.message, true);
+      }
+    }
+
+    async function saveTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      const updates = {};
+      for (const el of document.querySelectorAll('#cfgFields [data-key]')) {
+        const k = el.dataset.key;
+        const t = el.dataset.type;
+        if (t === 'boolean') updates[k] = el.checked;
+        else if (t === 'integer') updates[k] = parseInt(el.value, 10);
+        else if (t === 'number') updates[k] = parseFloat(el.value);
+        else if (t === 'object' || t === 'array') {
+          try { updates[k] = JSON.parse(el.value); } catch (_) { toast('JSON 格式错误: ' + k, true); return; }
+        } else updates[k] = el.value;
+      }
+      try {
+        await api('/api/tasks/' + encodeURIComponent(tid) + '/config', { method: 'PUT', body: JSON.stringify(updates) });
+        toast('配置已保存到 config.yaml');
+      } catch (e) {
+        toast('保存失败: ' + e.message, true);
+      }
+    }
+
+    async function resetTaskConfig() {
+      const tid = document.getElementById('cfgTaskSelect').value;
+      if (!tid) return;
+      try {
+        await api('/api/tasks/' + encodeURIComponent(tid) + '/config/reset', { method: 'POST', body: '{}' });
+        toast('已恢复默认配置');
+        loadTaskConfig();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadSettings() {
+      try {
+        const s = (await api('/api/settings')).data || {};
+        document.getElementById('accountTag').value = (s.cloud && s.cloud.account_tag) || 'default';
+        document.getElementById('setPaidTime').checked = Boolean(s.cloud && s.cloud.use_paid_time);
+        document.getElementById('setSchedEnabled').checked = Boolean(s.scheduler && s.scheduler.enabled);
+        document.getElementById('setSchedTime').value = (s.scheduler && s.scheduler.daily_time) || '05:00';
+        document.getElementById('setSchedTasks').value = ((s.scheduler && s.scheduler.tasks) || ['main']).join(',');
+      } catch (_) {}
+    }
+
+    async function saveSettings() {
+      const tasks = document.getElementById('setSchedTasks').value.split(',').map(x => x.trim()).filter(Boolean);
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            cloud: {
+              account_tag: document.getElementById('accountTag').value.trim() || 'default',
+              use_paid_time: document.getElementById('setPaidTime').checked,
+            },
+            scheduler: {
+              enabled: document.getElementById('setSchedEnabled').checked,
+              daily_time: document.getElementById('setSchedTime').value.trim() || '05:00',
+              tasks: tasks.length ? tasks : ['main'],
+            }
+          })
+        });
+        toast('插件设置已保存');
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function startBrowser() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        await api('/api/cloudgame/start', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast('浏览器已就绪');
+        refreshAll();
+        refreshPreview(true);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function stopBrowser() {
+      try { await api('/api/cloudgame/stop', { method: 'POST', body: '{}' }); toast('已离开并断开浏览器'); refreshAll(); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function enterGame() {
+      try { const r = await api('/api/cloudgame/enter', { method: 'POST', body: '{}' }); toast(r.message); refreshAll(); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function reloadCloud() {
+      try { await api('/api/cloudgame/reload', { method: 'POST', body: '{}' }); toast('页面已刷新'); setTimeout(() => refreshPreview(true), 800); }
+      catch (e) { toast(e.message, true); }
+    }
+
+    async function startQrLogin() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        const r = await api('/api/cloudgame/login/qrcode/start', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast(r.message);
+        updateQrUi(r.data);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function refreshQr() {
+      try { const r = await api('/api/cloudgame/login/qrcode/refresh', { method: 'POST', body: '{}' }); toast(r.message); updateQrUi(r.data); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function pollLoginStatus() {
+      try { const r = await api('/api/cloudgame/login/status'); updateQrUi(r.data); }
+      catch (e) { toast(e.message, true); }
+    }
+    function updateQrUi(d) {
+      if (!d) return;
+      document.getElementById('qrStatusText').textContent = d.logged_in
+        ? `已登录 (AID: ${d.aid || '-'})`
+        : `阶段: ${d.stage || '-'} ${d.qr_scanned ? '· 已扫码待确认' : (d.qr_expired ? '· 二维码已过期' : '')}`;
+      document.getElementById('qrLinkText').textContent = d.qr_link ? ('二维码链接: ' + d.qr_link) : '';
+      const img = document.getElementById('qrImg');
+      if (d.qr_available && !d.logged_in) {
+        img.src = withToken('/api/cloudgame/qrcode?t=' + Date.now());
+        img.style.display = 'block';
+      } else if (d.logged_in) {
+        img.style.display = 'none';
+      }
+    }
+
+    async function inputPhone() {
+      try { const r = await api('/api/cloudgame/login/phone', { method: 'POST', body: JSON.stringify({ phone: document.getElementById('phoneInput').value }) }); toast(r.message); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function sendSms() {
+      try { const r = await api('/api/cloudgame/login/code/send', { method: 'POST', body: '{}' }); toast(r.message); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function inputCode() {
+      try { const r = await api('/api/cloudgame/login/code/input', { method: 'POST', body: JSON.stringify({ code: document.getElementById('codeInput').value }) }); toast(r.message); }
+      catch (e) { toast(e.message, true); }
+    }
+    async function submitLogin() {
+      try {
+        const tag = document.getElementById('accountTag').value.trim() || 'default';
+        const r = await api('/api/cloudgame/login/submit', { method: 'POST', body: JSON.stringify({ account_tag: tag }) });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function runSelectedTasks() {
+      const selected = Array.from(document.querySelectorAll('.task-chk:checked')).map(el => el.value);
+      if (!selected.length) { toast('请至少勾选一个任务', true); return; }
+      try {
+        const r = await api('/api/task/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            tasks: selected,
+            account_tag: document.getElementById('accountTag').value.trim() || 'default',
+            exit_browser_after: document.getElementById('exitAfter').checked,
+          })
+        });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function runSingle(taskId) {
+      try {
+        const r = await api('/api/task/single', {
+          method: 'POST',
+          body: JSON.stringify({
+            task: taskId,
+            account_tag: document.getElementById('accountTag').value.trim() || 'default',
+            exit_browser_after: document.getElementById('exitAfter').checked,
+          })
+        });
+        toast(r.message);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+    async function pauseTask() { try { toast((await api('/api/task/pause', { method: 'POST', body: '{}' })).message); } catch (e) { toast(e.message, true); } }
+    async function resumeTask() { try { toast((await api('/api/task/resume', { method: 'POST', body: '{}' })).message); } catch (e) { toast(e.message, true); } }
+    async function stopTask() { try { toast((await api('/api/task/stop', { method: 'POST', body: '{}' })).message); refreshAll(); } catch (e) { toast(e.message, true); } }
+    async function testNotify() { try { toast((await api('/api/notify/test', { method: 'POST', body: '{}' })).message); } catch (e) { toast(e.message, true); } }
+
+    async function refreshPreview(force = false) {
+      if (previewBusy || (!force && !document.getElementById('autoPreview').checked)) return;
+      previewBusy = true;
+      try {
+        const img = document.getElementById('previewImg');
+        const empty = document.getElementById('previewEmpty');
+        const url = withToken('/api/backend/screenshot?format=jpeg&quality=70&width=1280&t=' + Date.now());
+        const res = await fetch(url);
+        if (!res.ok) {
+          img.style.display = 'none';
+          empty.style.display = 'block';
+          return;
+        }
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const old = img.dataset.objUrl;
+        img.src = objUrl;
+        img.dataset.objUrl = objUrl;
+        if (old) URL.revokeObjectURL(old);
+        img.style.display = 'block';
+        empty.style.display = 'none';
+      } catch (_) {
+      } finally {
+        previewBusy = false;
+      }
+    }
+
+    function mapToViewport(evt) {
+      const img = document.getElementById('previewImg');
+      const rect = img.getBoundingClientRect();
+      const rx = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
+      const ry = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
+      return { x: Math.round(rx * 1920), y: Math.round(ry * 1080) };
+    }
+
+    const previewImg = document.getElementById('previewImg');
+    previewImg.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      dragStart = mapToViewport(e);
+    });
+    previewImg.addEventListener('mouseup', async (e) => {
+      if (!dragStart) return;
+      const end = mapToViewport(e);
+      const start = dragStart;
+      dragStart = null;
+      const dist = Math.hypot(end.x - start.x, end.y - start.y);
+      try {
+        if (dist >= 12) {
+          await api('/api/operator/call', {
+            method: 'POST',
+            body: JSON.stringify({ method: 'drag', params: { x1: start.x, y1: start.y, x2: end.x, y2: end.y } })
+          });
+        } else {
+          await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'click', params: end }) });
+        }
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (err) { toast(err.message, true); }
+    });
+
+    async function sendKey(key) {
+      try {
+        await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'key_press', params: { key } }) });
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (e) { toast(e.message, true); }
+    }
+    async function sendText() {
+      const text = document.getElementById('typeInput').value;
+      if (!text) return;
+      try {
+        await api('/api/operator/call', { method: 'POST', body: JSON.stringify({ method: 'type_text', params: { text } }) });
+        document.getElementById('typeInput').value = '';
+        setTimeout(() => refreshPreview(true), 250);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    function connectLogs() {
+      if (es) { es.close(); es = null; }
+      const box = document.getElementById('logBox');
+      es = new EventSource(withToken('/api/backend/logs/stream'));
+      es.onmessage = (evt) => {
+        try {
+          const item = JSON.parse(evt.data);
+          const line = document.createElement('div');
+          line.className = 'log-' + (item.level || 'INFO');
+          line.textContent = `[${item.time || ''}] [${item.level || 'INFO'}] ${item.message || ''}`;
+          box.appendChild(line);
+          if (box.childNodes.length > 400) box.removeChild(box.firstChild);
+          box.scrollTop = box.scrollHeight;
+        } catch (_) {}
+      };
+    }
+    function clearLogs() { document.getElementById('logBox').innerHTML = ''; }
+
+    document.getElementById('tokenInput').value = getToken();
+    refreshAll();
+    connectLogs();
+    setInterval(() => refreshPreview(false), 2000);
+    setInterval(() => refreshAll(), 6000);
+  </script>
+</body>
+</html>

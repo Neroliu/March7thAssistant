@@ -1,0 +1,91 @@
+# March7thAssistant Headless Cloud Gaming HTTP Server Container (Linux)
+#
+# Zero-invasion companion image alongside upstream Dockerfile:
+# Runs March7thAssistant against https://sr.mihoyo.com/cloud using system Chromium +
+# chromedriver and exposes Web Console + OK-WW/SRAServer-aligned REST API on :5075.
+#
+# Build: docker build -f Dockerfile.headless -t march7th-headless .
+# Run:   docker compose -f docker-compose.headless.yml up -d --build
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TZ=Asia/Shanghai \
+    M7A_HOST=0.0.0.0 \
+    M7A_PORT=5075 \
+    M7A_DATA_DIR=/app/userdata \
+    M7A_PROFILE_ROOT=/app/browser_profiles \
+    M7A_HEADLESS=true \
+    M7A_MUTE_AUDIO=true \
+    MARCH7TH_CLOUD_GAME_ENABLE=true \
+    MARCH7TH_BROWSER_HEADLESS_ENABLE=true \
+    MARCH7TH_BROWSER_HEADLESS_RESTART_ON_NOT_LOGGED_IN=false \
+    MARCH7TH_BROWSER_TYPE=chromium \
+    MARCH7TH_BROWSER_PATH=/usr/local/bin/chromium-container \
+    MARCH7TH_DRIVER_PATH=/usr/bin/chromedriver \
+    MARCH7TH_AFTER_FINISH=None \
+    MARCH7TH_DOCKER_STARTED=true
+
+# System Chromium + matching chromedriver + CJK fonts + OpenCV/ONNX runtime libs + tini
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        chromium \
+        chromium-driver \
+        fonts-noto-cjk \
+        libatomic1 \
+        libgl1 \
+        libglib2.0-0 \
+        libgomp1 \
+        libnss3 \
+        libatk1.0-0 \
+        libatk-bridge2.0-0 \
+        libcups2 \
+        libdrm2 \
+        libxkbcommon0 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxfixes3 \
+        libxrandr2 \
+        libgbm1 \
+        libasound2 \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Container-safe Chromium wrapper for root execution without setuid sandbox
+RUN printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage "$@"\n' \
+        > /usr/local/bin/chromium-container \
+    && chmod +x /usr/local/bin/chromium-container
+
+WORKDIR /app
+
+# Install headless + HTTP server dependencies
+COPY plugins/headless_server/requirements.txt /tmp/requirements-headless.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-headless.txt \
+    && rm -f /tmp/requirements-headless.txt
+
+# Copy repository source, assets, tasks, tools, and headless server plugin
+COPY main.py main_headless.py build.py ./
+COPY module ./module
+COPY tasks ./tasks
+COPY utils ./utils
+COPY tools ./tools
+COPY assets ./assets
+COPY plugins ./plugins
+
+# Compile i18n catalogs & pre-warm RapidOCR models into image
+RUN python -m tools.i18n compile \
+    && M7A_DATA_DIR=/tmp/m7a-build-data python build.py --task ocr \
+    && rm -rf /tmp/m7a-build-data /app/logs /app/config.yaml
+
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Persistent volumes: userdata (config.yaml/runs), plugin configs, browser profiles, logs
+VOLUME ["/app/userdata", "/app/configs", "/app/browser_profiles", "/app/logs"]
+
+EXPOSE 5075
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

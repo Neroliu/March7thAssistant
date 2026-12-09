@@ -1,0 +1,56 @@
+# March7thAssistant Headless Cloud Gaming HTTP Server Compose
+#
+#   docker compose -f docker-compose.headless.yml up -d
+#   打开浏览器访问: http://localhost:5075
+#   首次使用请在页面中通过「一键拉起米游社二维码」扫码登录，登录态会自动持久化保存在数据卷中。
+
+services:
+  m7a-headless:
+    # 默认直接拉取 GitHub Actions 构建并推送到 GHCR 的镜像：
+    image: ghcr.io/neroliu/march7thassistant:${M7A_IMAGE_TAG:-latest}
+    # 如需本地源码构建，取消下面三行注释并注释掉上面一行：
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile.headless
+    # image: m7a-headless:local
+    container_name: m7a-headless
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "5075:5075"
+    environment:
+      TZ: "Asia/Shanghai"
+      M7A_HOST: "0.0.0.0"
+      M7A_PORT: "5075"
+      # 暴露到局域网/公网前务必修改为强随机令牌；留空则关闭鉴权
+      M7A_ACCESS_TOKEN: "change-me"
+      M7A_HEADLESS: "true"
+      M7A_MUTE_AUDIO: "true"
+      M7A_ACCOUNT_TAG: "default"
+      MARCH7TH_LOG_LEVEL: "INFO"
+      # 可选：每日定时执行时间 (HH:MM) 与任务列表（逗号分隔）
+      # M7A_DAILY_TIME: "05:00"
+      # M7A_DAILY_TASKS: "main"
+      # 可选：优先使用云游戏付费时长
+      # M7A_USE_PAID_TIME: "false"
+    volumes:
+      - m7a-userdata:/app/userdata
+      - m7a-configs:/app/configs
+      - m7a-browser-profiles:/app/browser_profiles
+      - m7a-logs:/app/logs
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5075/api/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  m7a-userdata:
+  m7a-configs:
+  m7a-browser-profiles:
+  m7a-logs:

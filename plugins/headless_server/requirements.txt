@@ -1,0 +1,28 @@
+# Headless Cloud Gaming & HTTP Server dependencies for March7thAssistant (Linux / Docker).
+# Excludes Windows-only and PySide6 GUI packages while staying aligned with pyproject.toml [docker]
+# and adding Starlette + Uvicorn for the external HTTP API & Web Console.
+
+polib==1.2.0
+ruamel.yaml==0.19.1
+playsound3==3.3.1
+psutil==7.2.2
+requests[socks]==2.34.2
+charset_normalizer==3.4.7
+Pillow==13.0.0
+numpy==2.4.6
+opencv-python==4.13.0.92
+PySocks==1.7.1
+PyPAC==0.18.3
+matrix-nio==0.25.2
+python-socks[asyncio]==2.8.1
+selenium==4.44.0
+websocket-client==1.9.0
+rapidocr==3.8.1
+onnxruntime==1.26.0
+openvino==2026.2.0
+
+# HTTP API & SSE server (aligned with ok-wuthering-waves & CloudGameManager)
+starlette>=0.40.0
+uvicorn>=0.32.0
+sse-starlette>=2.1.0
+typing-extensions>=4.11.0

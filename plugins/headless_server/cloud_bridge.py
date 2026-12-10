@@ -30,7 +30,9 @@ from plugins.headless_server.hooks import (
     detect_system_browser_path,
     detect_system_driver_path,
     parse_cdp_debugger_address,
+    probe_cdp_endpoint,
     resolve_account_profile_dir,
+    url_matches_target,
 )
 from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
 
@@ -150,11 +152,7 @@ class CloudBrowserBridge:
 
     def _cdp_url(self) -> str:
         cfg = self._cloud_cfg()
-        return (
-            str(cfg.get("cdp_url") or "")
-            or os.environ.get("M7A_CDP_URL", "")
-            or os.environ.get("CGM_BROWSER_CDP_URL", "")
-        ).strip()
+        return str(cfg.get("cdp_url") or "").strip()
 
     def is_cdp_mode(self) -> bool:
         return bool(self._cdp_url())
@@ -171,12 +169,7 @@ class CloudBrowserBridge:
                 return False
 
     def _probe_cdp_endpoint(self, cdp_url: str) -> bool:
-        base = cdp_url if "://" in cdp_url else f"http://{cdp_url}"
-        try:
-            with urllib.request.urlopen(f"{base.rstrip('/')}/json/version", timeout=2.0) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
+        return probe_cdp_endpoint(cdp_url, timeout=2.0)
 
     def start(self, *, account_tag: str | None = None, navigate: bool = True) -> dict[str, Any]:
         """Connect to shared CDP browser or launch a standalone headless Chromium."""
@@ -224,7 +217,7 @@ class CloudBrowserBridge:
                 profile_dir.mkdir(parents=True, exist_ok=True)
                 for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
                     lp = profile_dir / lock_name
-                    if lp.is_symlink() and not lp.exists():
+                    if lp.exists() or lp.is_symlink():
                         try:
                             lp.unlink()
                         except OSError:
@@ -278,13 +271,12 @@ class CloudBrowserBridge:
             matched = None
             for h in handles:
                 self._driver.switch_to.window(h)
-                if "sr.mihoyo.com/cloud" in (self._driver.current_url or "").lower():
+                if url_matches_target(self._driver.current_url or "", target_url):
                     matched = h
                     break
             if matched is None and handles:
                 self._driver.switch_to.window(handles[0])
-            cur = (self._driver.current_url or "").lower()
-            if "sr.mihoyo.com/cloud" not in cur:
+            if not url_matches_target(self._driver.current_url or "", target_url):
                 self._driver.get(target_url)
         except Exception as exc:
             logger.warning("Failed to navigate cloud tab: %s", exc)
@@ -362,6 +354,10 @@ class CloudBrowserBridge:
             if self._driver is not None:
                 if not self._owns_browser and navigate_blank:
                     try:
+                        self._driver.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
+                    except Exception:
+                        pass
+                    try:
                         self._driver.get("about:blank")
                     except Exception:
                         pass
@@ -401,6 +397,7 @@ class CloudBrowserBridge:
                         paid_min = _parse_minutes(str(wallet.get("paid_raw") or ""))
                         free_min = _parse_minutes(str(wallet.get("free_raw") or ""))
                         aid = str(wallet.get("aid") or "")
+                    self._last_error = ""
                 except Exception as exc:
                     self._last_error = str(exc)
 
@@ -466,6 +463,12 @@ class CloudBrowserBridge:
 
     # ── Cloud Game Login (QR Code + Stepwise Phone/Captcha) ─────────────────
 
+    def _merge_login_result(self, *, ok: bool, message: str) -> dict[str, Any]:
+        res = self.login_status()
+        res["ok"] = bool(ok)
+        res["message"] = message
+        return res
+
     def login_open(self, *, force: bool = False, timeout: float = 10.0, account_tag: str | None = None) -> dict[str, Any]:
         with self._lock:
             self.start(account_tag=account_tag, navigate=True)
@@ -481,11 +484,10 @@ class CloudBrowserBridge:
                     break
                 time.sleep(0.4)
                 status = self.get_status(live=True)
-            return {
-                "ok": True,
-                "message": "已登录云·星穹铁道" if status["logged_in"] else f"当前状态: {status['state']}",
-                **self.login_status(),
-            }
+            return self._merge_login_result(
+                ok=True,
+                message="已登录云·星穹铁道" if status["logged_in"] else f"当前状态: {status['state']}",
+            )
 
     def login_status(self) -> dict[str, Any]:
         with self._lock:
@@ -616,7 +618,7 @@ class CloudBrowserBridge:
                 self._store_qr_bytes_locked(png_bytes)
             except Exception as exc:
                 self._last_error = f"获取二维码失败: {exc}"
-                return {"ok": False, "message": self._last_error, **self.login_status()}
+                return self._merge_login_result(ok=False, message=self._last_error)
             finally:
                 try:
                     self._driver.switch_to.default_content()
@@ -730,9 +732,9 @@ class CloudBrowserBridge:
                                 cb.click()
                             except Exception:
                                 pass
-                return {"ok": True, "message": "已填入手机号", **self.login_status()}
+                return self._merge_login_result(ok=True, message="已填入手机号")
             except Exception as exc:
-                return {"ok": False, "message": f"填入手机号失败: {exc}", **self.login_status()}
+                return self._merge_login_result(ok=False, message=f"填入手机号失败: {exc}")
             finally:
                 try:
                     self._driver.switch_to.default_content()
@@ -755,12 +757,12 @@ class CloudBrowserBridge:
                         btn = el
                         break
                 if btn is None:
-                    return {"ok": False, "message": "未找到获取验证码按钮", **self.login_status()}
+                    return self._merge_login_result(ok=False, message="未找到获取验证码按钮")
                 btn.click()
                 time.sleep(min(timeout, 2.0))
-                return {"ok": True, "message": "已触发获取验证码（若弹出滑块请在画面中完成）", **self.login_status()}
+                return self._merge_login_result(ok=True, message="已触发获取验证码（若弹出滑块请在画面中完成）")
             except Exception as exc:
-                return {"ok": False, "message": f"发送验证码失败: {exc}", **self.login_status()}
+                return self._merge_login_result(ok=False, message=f"发送验证码失败: {exc}")
             finally:
                 try:
                     self._driver.switch_to.default_content()
@@ -783,9 +785,9 @@ class CloudBrowserBridge:
                 inp = self._driver.find_element(By.CSS_SELECTOR, "input[placeholder*='验证码'], input[maxlength='6']")
                 inp.clear()
                 inp.send_keys(cleaned)
-                return {"ok": True, "message": "已填入短信验证码", **self.login_status()}
+                return self._merge_login_result(ok=True, message="已填入短信验证码")
             except Exception as exc:
-                return {"ok": False, "message": f"填入验证码失败: {exc}", **self.login_status()}
+                return self._merge_login_result(ok=False, message=f"填入验证码失败: {exc}")
             finally:
                 try:
                     self._driver.switch_to.default_content()
@@ -857,7 +859,7 @@ class CloudBrowserBridge:
         if act == "refresh":
             ok, msg, _ = self.operator_call("reload", {})
             time.sleep(min(wait_after, 2.0))
-            return {"ok": ok, "message": msg, **self.login_status()}
+            return self._merge_login_result(ok=ok, message=msg)
         st = self.login_status()
         box = (st.get("captcha") or {}).get("box") or {}
         rel = bool(params.get("relative_to_box", False))
@@ -881,7 +883,7 @@ class CloudBrowserBridge:
         else:
             return {"ok": False, "message": f"不支持的验证码交互动作: {action}"}
         time.sleep(max(0.1, min(wait_after, 3.0)))
-        return {"ok": ok, "message": msg, **self.login_status()}
+        return self._merge_login_result(ok=ok, message=msg)
 
     def enter_game(self, *, timeout: float = 120.0, use_paid_time: bool = False) -> dict[str, Any]:
         with self._lock:

@@ -91,8 +91,9 @@ def main(argv: list[str] | None = None) -> int:
             runtime.update_settings({"cloud": cloud_patch})
 
     def _handle_sig(_signum, _frame):
-        runtime.shutdown()
-        sys.exit(0)
+        # Signal-safe exit request: avoid acquiring locks inside signal context
+        runtime.exit_event.set()
+        raise SystemExit(0)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -124,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             workflow_name=args.workflow_name,
             workflow_step_path=args.workflow_step_path,
             account_tag=args.account or None,
-            exit_browser_after=True if (args.exit or args.worker) else False,
+            exit_browser_after=bool(args.exit),
+            notify=not args.no_notify,
             preview_file=args.preview_file or None,
         )
     finally:

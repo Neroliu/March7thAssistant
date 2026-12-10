@@ -14,15 +14,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from plugins.headless_server import CloudBrowserUnavailableError
 from plugins.headless_server.hooks import (
     install_cloud_hooks,
+    install_no_notify_hook,
     parse_cdp_debugger_address,
+    probe_cdp_endpoint,
     resolve_account_profile_dir,
     uninstall_cloud_hooks,
+    uninstall_no_notify_hook,
+    url_matches_target,
+    wrap_driver_with_io_lock,
 )
 from plugins.headless_server.runtime import HeadlessRuntime
 from plugins.headless_server.scheduler import DailyScheduler
-from plugins.headless_server.server import HeadlessApiService, build_openapi_spec
+from plugins.headless_server.server import HeadlessApiService, build_openapi_spec, create_starlette_app
 from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
 
 
@@ -30,14 +36,23 @@ class TestSettingsAndHooks(unittest.TestCase):
     def test_sanitize_account_tag(self):
         self.assertEqual(sanitize_account_tag("default"), "default")
         self.assertEqual(sanitize_account_tag(" user/123 @ test "), "user_123_test")
+        self.assertEqual(sanitize_account_tag("user.1"), "user_1")
+        self.assertEqual(sanitize_account_tag("小号-01"), "-01")
         self.assertEqual(sanitize_account_tag("..."), "default")
+        self.assertEqual(sanitize_account_tag("___"), "default")
 
     def test_parse_cdp_debugger_address(self):
         self.assertEqual(parse_cdp_debugger_address("http://127.0.0.1:9222"), "127.0.0.1:9222")
         self.assertEqual(parse_cdp_debugger_address("127.0.0.1:9222/"), "127.0.0.1:9222")
         self.assertEqual(parse_cdp_debugger_address(""), "")
 
-    def test_settings_env_overrides_and_masking(self):
+    def test_url_matches_target(self):
+        self.assertTrue(url_matches_target("https://sr.mihoyo.com/cloud/#/home", "https://sr.mihoyo.com/cloud"))
+        self.assertFalse(url_matches_target("about:blank", "https://sr.mihoyo.com/cloud"))
+        self.assertTrue(url_matches_target("https://custom.example.com/game/play", "https://custom.example.com/game"))
+        self.assertFalse(url_matches_target("https://sr.mihoyo.com/cloud", "https://custom.example.com/game"))
+
+    def test_settings_env_overrides_not_persisted_and_empty_cdp_disables(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "headless_server.json"
             with mock.patch.dict(
@@ -61,18 +76,48 @@ class TestSettingsAndHooks(unittest.TestCase):
                 pub = store.public_dict()
                 self.assertEqual(pub["server"]["access_token"], "***")
 
-                # Updating with masked "***" must preserve the real secret
+                # Updating with masked "***" must preserve the env secret in memory
+                # and NEVER persist env-injected token or cdp_url to disk.
                 store.update({"server": {"access_token": "***"}, "cloud": {"account_tag": "alt-1"}})
                 self.assertEqual(store.get()["server"]["access_token"], "super-secret-token")
                 self.assertEqual(store.get()["cloud"]["account_tag"], "alt-1")
+
+                on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["server"]["access_token"], "")
+                self.assertEqual(on_disk["cloud"]["cdp_url"], "")
+                self.assertEqual(on_disk["server"]["port"], 5075)
+                self.assertEqual(on_disk["cloud"]["account_tag"], "alt-1")
+
+            # Even if an old disk file had a stale cdp_url, explicit M7A_CDP_URL="" must disable CDP.
+            stale = json.loads(cfg_path.read_text(encoding="utf-8"))
+            stale["cloud"]["cdp_url"] = "http://127.0.0.1:9222"
+            cfg_path.write_text(json.dumps(stale), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"M7A_CDP_URL": "", "CGM_BROWSER_CDP_URL": ""}, clear=False):
+                store2 = PluginSettingsStore(cfg_path)
+                self.assertEqual(store2.get()["cloud"]["cdp_url"], "")
+
+    def test_probe_cdp_endpoint_bypasses_http_proxy(self):
+        fake_resp = mock.MagicMock()
+        fake_resp.status = 200
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = fake_resp
+        with mock.patch("urllib.request.build_opener", return_value=fake_opener) as build_mock:
+            ok = probe_cdp_endpoint("http://127.0.0.1:9222", timeout=1.5)
+            self.assertTrue(ok)
+            # Ensure ProxyHandler({}) was passed to build_opener
+            handler = build_mock.call_args[0][0]
+            self.assertEqual(getattr(handler, "proxies", None), {})
+            fake_opener.open.assert_called_once_with("http://127.0.0.1:9222/json/version", timeout=1.5)
 
     def test_resolve_account_profile_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = resolve_account_profile_dir(tmp, "acct 01")
             self.assertEqual(p, Path(tmp).resolve() / "acct_01")
 
-    def test_cloud_hooks_cdp_stop_never_kills_shared_browser(self):
-        """When M7A_CDP_URL is active, stop_game() must navigate to about:blank & release driver only."""
+    def test_cloud_hooks_cdp_stop_and_atexit_never_kill_shared_browser(self):
+        """When M7A_CDP_URL is active, stop_game() & _clean_at_exit() must detach driver only."""
         from module.game.cloud import CloudGameController
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,11 +138,88 @@ class TestSettingsAndHooks(unittest.TestCase):
 
                 ok = fake_ctrl.stop_game()
                 self.assertTrue(ok)
+                fake_ctrl.driver.execute_cdp_cmd.assert_any_call("Emulation.clearDeviceMetricsOverride", {})
                 fake_ctrl.driver.get.assert_called_once_with("about:blank")
                 fake_ctrl.driver.quit.assert_not_called()
                 fake_ctrl._release_attached_driver.assert_called_once()
+
+                # _clean_at_exit must release driver even when _preserve_browser_on_exit is False
+                fake_ctrl._release_attached_driver.reset_mock()
+                fake_ctrl._preserve_browser_on_exit = False
+                fake_ctrl._clean_at_exit()
+                fake_ctrl._release_attached_driver.assert_called_once()
+
+                # Fail fast if CDP endpoint is unreachable on connect
+                with mock.patch("plugins.headless_server.hooks.probe_cdp_endpoint", return_value=False):
+                    with self.assertRaises(CloudBrowserUnavailableError):
+                        fake_ctrl._connect_or_create_browser(headless_flag=True)
             finally:
                 uninstall_cloud_hooks()
+
+    def test_wrap_driver_with_io_lock_skips_preview_when_busy(self):
+        import threading
+
+        fake_drv = mock.MagicMock()
+        fake_drv.execute_cdp_cmd.return_value = {"data": ""}
+        lock = wrap_driver_with_io_lock(fake_drv)
+        self.assertIs(getattr(fake_drv, "_m7a_io_lock", None), lock)
+
+        # Simulate another thread holding the IO lock; non-blocking acquire must fail cleanly
+        held = threading.Event()
+        release = threading.Event()
+
+        def holder():
+            with lock:
+                held.set()
+                release.wait(timeout=2.0)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        try:
+            self.assertTrue(held.wait(timeout=2.0))
+            self.assertFalse(lock.acquire(blocking=False))
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    def test_no_notify_hook_suppresses_notifications(self):
+        from module.notification.notification import Notification
+
+        install_no_notify_hook()
+        try:
+            n = object.__new__(Notification)
+            n._batch_mode = True
+            n._batch_messages = ["msg"]
+            n._batch_images = []
+            n._batch_has_error = True
+            n.notifiers = {"mock": mock.MagicMock()}
+            n.notify(content="hello")
+            n.flush_batch()
+            n.notifiers["mock"].send.assert_not_called()
+            self.assertFalse(n._batch_mode)
+            self.assertEqual(n._batch_messages, [])
+        finally:
+            uninstall_no_notify_hook()
+
+    def test_main_headless_worker_respects_exit_and_no_notify_flags(self):
+        import main_headless
+
+        with mock.patch("plugins.headless_server.runtime.HeadlessRuntime") as rt_cls:
+            rt_inst = rt_cls.return_value
+            rt_inst.run_tasks_blocking.return_value = 0
+
+            rc = main_headless.main(["--worker", "--task", "daily", "--no-notify"])
+            self.assertEqual(rc, 0)
+            call_kwargs = rt_inst.run_tasks_blocking.call_args.kwargs
+            self.assertFalse(call_kwargs["exit_browser_after"])
+            self.assertFalse(call_kwargs["notify"])
+
+            rt_inst.run_tasks_blocking.reset_mock()
+            rc2 = main_headless.main(["--worker", "--task", "power", "--exit"])
+            self.assertEqual(rc2, 0)
+            call_kwargs2 = rt_inst.run_tasks_blocking.call_args.kwargs
+            self.assertTrue(call_kwargs2["exit_browser_after"])
+            self.assertTrue(call_kwargs2["notify"])
 
 
 class TestHeadlessApiService(unittest.TestCase):
@@ -205,6 +327,45 @@ class TestHeadlessApiService(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(media, "image/png")
         self.assertEqual(data, b"\x89PNG\r\n\x1a\nFAKEQR")
+
+    def test_login_failure_never_overwritten_by_login_status(self):
+        auth = "Bearer test-token-123"
+        with mock.patch.object(
+            self.runtime.cloud,
+            "login_status",
+            return_value={"ok": True, "logged_in": False, "stage": "login_dialog"},
+        ):
+            res = self.runtime.cloud._merge_login_result(ok=False, message="二维码加载超时")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["message"], "二维码加载超时")
+            self.assertEqual(res["stage"], "login_dialog")
+
+            # Verify HTTP API returns 400 and success=False on captcha interact error
+            with mock.patch.object(
+                self.runtime.cloud,
+                "operator_call",
+                return_value=(False, "Browser is not connected", None),
+            ):
+                st, body = self.service.handle_json(
+                    "POST",
+                    "/api/cloudgame/login/captcha/interact",
+                    body={"action": "click", "x": 10, "y": 20, "wait_after": 0.1},
+                    auth_header=auth,
+                )
+                self.assertEqual(st, 400)
+                self.assertFalse(body["success"])
+
+    def test_screenshot_invalid_quality_returns_400(self):
+        from starlette.testclient import TestClient
+
+        app = create_starlette_app(self.runtime, access_token="test-token-123")
+        client = TestClient(app)
+        resp = client.get(
+            "/api/backend/screenshot?quality=notanint",
+            headers={"Authorization": "Bearer test-token-123"},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(resp.json()["success"])
 
     def test_scheduler_tick(self):
         from datetime import datetime

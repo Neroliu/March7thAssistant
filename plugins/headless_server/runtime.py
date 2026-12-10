@@ -34,6 +34,7 @@ from plugins.headless_server.hooks import (
     detect_system_browser_path,
     detect_system_driver_path,
     install_cloud_hooks,
+    install_no_notify_hook,
 )
 from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
 from plugins.headless_server.task_catalog import M7aTaskCatalog
@@ -394,6 +395,10 @@ class HeadlessRuntime:
         if cdp_url:
             env["M7A_CDP_URL"] = cdp_url
             env["CGM_BROWSER_CDP_URL"] = cdp_url
+        else:
+            # Explicit empty string prevents worker from picking up any stale disk cdp_url
+            env["M7A_CDP_URL"] = ""
+            env["CGM_BROWSER_CDP_URL"] = ""
         b_path = detect_system_browser_path(str(cloud_cfg.get("browser_path") or ""))
         d_path = detect_system_driver_path(str(cloud_cfg.get("driver_path") or ""))
         if b_path:
@@ -587,6 +592,7 @@ class HeadlessRuntime:
         self._stop_requested.set()
         with self._task_lock:
             proc = self._active_proc
+            runner = self._runner_thread
             running = self._task_state["running"]
 
         if not running and proc is None:
@@ -595,12 +601,13 @@ class HeadlessRuntime:
         # Step 1: Cooperative stop via M7A native control file
         self._write_control_command("stop")
         worker_cfg = self.settings_store.get().get("worker") or {}
-        grace = float(grace_seconds if grace_seconds is not None else worker_cfg.get("stop_grace_seconds", 15))
+        grace = float(grace_seconds if grace_seconds is not None else worker_cfg.get("stop_grace_seconds", 4.0))
+        grace = max(0.5, min(grace, 5.0))
 
         if proc is not None and proc.poll() is None:
-            deadline = time.monotonic() + max(1.0, grace)
+            deadline = time.monotonic() + grace
             while proc.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.25)
+                time.sleep(0.15)
 
             if proc.poll() is None:
                 logger.warning("Worker pid=%d did not stop cooperatively within %.1fs; terminating", proc.pid, grace)
@@ -615,7 +622,7 @@ class HeadlessRuntime:
                     except Exception:
                         pass
                 try:
-                    proc.wait(timeout=5.0)
+                    proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     try:
                         if sys.platform != "win32":
@@ -624,6 +631,14 @@ class HeadlessRuntime:
                             proc.kill()
                     except Exception:
                         pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
+        # Wait briefly for worker orchestration thread to finish cleanup & flip running=False
+        if runner is not None and runner.is_alive() and runner is not threading.current_thread():
+            runner.join(timeout=1.5)
 
         return {"stopped": True, "message": "已停止当前任务", "status": self.get_task_status()}
 
@@ -637,6 +652,7 @@ class HeadlessRuntime:
         workflow_step_path: str = "",
         account_tag: str | None = None,
         exit_browser_after: bool = True,
+        notify: bool = True,
         preview_file: str | None = None,
     ) -> int:
         """Execute a task/workflow inside the current worker process using upstream main.py."""
@@ -652,9 +668,8 @@ class HeadlessRuntime:
         os.environ["MARCH7TH_BROWSER_HEADLESS_RESTART_ON_NOT_LOGGED_IN"] = "false"
         os.environ["MARCH7TH_AFTER_FINISH"] = "None"
         os.environ["MARCH7TH_BROWSER_TYPE"] = "chromium"
-        if cdp_url:
-            os.environ["M7A_CDP_URL"] = cdp_url
-            os.environ["CGM_BROWSER_CDP_URL"] = cdp_url
+        os.environ["M7A_CDP_URL"] = cdp_url
+        os.environ["CGM_BROWSER_CDP_URL"] = cdp_url
 
         # Install zero-invasion CloudGameController hooks BEFORE importing module.game or main.py
         install_cloud_hooks(
@@ -666,6 +681,8 @@ class HeadlessRuntime:
             cloud_url=str(cloud_cfg.get("url") or "https://sr.mihoyo.com/cloud"),
             headless=bool(cloud_cfg.get("headless", True)),
         )
+        if not notify:
+            install_no_notify_hook()
 
         # Optional background preview writer so /api/backend/screenshot works during task execution
         preview_stop = threading.Event()
@@ -723,17 +740,28 @@ class HeadlessRuntime:
 
     @staticmethod
     def _worker_preview_loop(preview_path: Path, stop_event: threading.Event) -> None:
+        import base64
+
         while not stop_event.is_set():
             try:
                 mod_game = sys.modules.get("module.game")
                 cg = getattr(mod_game, "cloud_game", None)
                 drv = getattr(cg, "driver", None)
                 if drv is not None:
-                    res = drv.execute_cdp_cmd("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
+                    io_lock = getattr(drv, "_m7a_io_lock", None)
+                    acquired = False
+                    if io_lock is not None:
+                        acquired = io_lock.acquire(blocking=False)
+                        if not acquired:
+                            stop_event.wait(timeout=3.0)
+                            continue
+                    try:
+                        res = drv.execute_cdp_cmd("Page.captureScreenshot", {"format": "jpeg", "quality": 65})
+                    finally:
+                        if acquired and io_lock is not None:
+                            io_lock.release()
                     b64 = res.get("data") if isinstance(res, dict) else None
                     if b64:
-                        import base64
-
                         tmp = preview_path.with_suffix(".tmp")
                         tmp.write_bytes(base64.b64decode(b64))
                         os.replace(tmp, preview_path)
@@ -799,7 +827,8 @@ class HeadlessRuntime:
     def shutdown(self) -> None:
         self.exit_event.set()
         try:
-            self.stop_tasks(grace_seconds=5.0)
+            # Keep total shutdown strictly under ProcessManager's 10s SIGKILL window
+            self.stop_tasks(grace_seconds=3.0)
         except Exception:
             pass
         try:

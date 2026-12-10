@@ -11,14 +11,18 @@ Enables:
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import shutil
 import sys
+import threading
+import urllib.request
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from plugins.headless_server import CloudBrowserUnavailableError
 from plugins.headless_server.settings import sanitize_account_tag
 
 logger = logging.getLogger("headless_server.hooks")
@@ -27,6 +31,8 @@ _HOOK_LOCK_STATE: dict[str, Any] = {
     "installed": False,
     "originals": {},
     "config": {},
+    "notify_installed": False,
+    "notify_originals": {},
 }
 
 
@@ -43,12 +49,61 @@ def parse_cdp_debugger_address(cdp_url: str) -> str:
     return f"{host}:{port}"
 
 
+def probe_cdp_endpoint(cdp_url: str, *, timeout: float = 2.0) -> bool:
+    """Probe a localhost CDP endpoint directly, bypassing HTTP_PROXY/HTTPS_PROXY."""
+    raw = (cdp_url or "").strip()
+    if not raw:
+        return False
+    base = raw if "://" in raw else f"http://{raw}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{base.rstrip('/')}/json/version", timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:
+        return False
+
+
+def url_matches_target(current_url: str, target_url: str) -> bool:
+    """Return True when current_url belongs to the configured cloud gaming target URL."""
+    cur = (current_url or "").strip().lower()
+    if not cur or cur.startswith("about:") or cur.startswith("chrome:"):
+        return False
+    parsed_target = urlparse((target_url or "https://sr.mihoyo.com/cloud").strip())
+    parsed_cur = urlparse(cur)
+    target_host = (parsed_target.hostname or "sr.mihoyo.com").lower()
+    target_path = (parsed_target.path or "/").rstrip("/").lower()
+    if (parsed_cur.hostname or "").lower() != target_host:
+        return False
+    if target_path and target_path != "/":
+        return (parsed_cur.path or "").lower().startswith(target_path)
+    return True
+
+
+def wrap_driver_with_io_lock(driver: Any) -> threading.RLock:
+    """Wrap Selenium WebDriver.execute() with a per-driver RLock for thread-safe preview capture."""
+    existing = getattr(driver, "__dict__", {}).get("_m7a_io_lock")
+    if existing is not None and hasattr(existing, "acquire") and hasattr(existing, "release"):
+        return existing
+    lock = threading.RLock()
+    driver._m7a_io_lock = lock
+    orig_execute = getattr(driver, "execute", None)
+    if callable(orig_execute):
+
+        def _locked_execute(driver_command: str, params: dict | None = None):
+            with lock:
+                return orig_execute(driver_command, params)
+
+        driver.execute = _locked_execute
+    return lock
+
+
 def detect_system_browser_path(preferred: str = "") -> str:
     """Locate Chromium/Chrome executable across Docker, Linux, macOS, and Windows."""
     candidates = [
         preferred,
         os.environ.get("M7A_BROWSER_PATH", ""),
         os.environ.get("MARCH7TH_BROWSER_PATH", ""),
+        os.environ.get("CGM_BROWSER_PATH", ""),
         "/usr/local/bin/chromium-container",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
@@ -104,7 +159,7 @@ def resolve_account_profile_dir(profile_root: str | Path, account_tag: str = "de
 
 def install_cloud_hooks(
     *,
-    cdp_url: str = "",
+    cdp_url: str | None = None,
     profile_root: str = "",
     account_tag: str = "default",
     browser_path: str = "",
@@ -115,7 +170,14 @@ def install_cloud_hooks(
     """Patch CloudGameController in memory without modifying upstream module/game/cloud.py."""
     from module.game.cloud import CloudGameController
 
-    eff_cdp = (cdp_url or os.environ.get("M7A_CDP_URL") or os.environ.get("CGM_BROWSER_CDP_URL") or "").strip()
+    if cdp_url is not None:
+        eff_cdp = cdp_url.strip()
+    elif "M7A_CDP_URL" in os.environ:
+        eff_cdp = os.environ["M7A_CDP_URL"].strip()
+    elif "CGM_BROWSER_CDP_URL" in os.environ:
+        eff_cdp = os.environ["CGM_BROWSER_CDP_URL"].strip()
+    else:
+        eff_cdp = ""
     eff_profile_root = (profile_root or os.environ.get("M7A_PROFILE_ROOT") or "").strip()
     eff_account = sanitize_account_tag(account_tag or os.environ.get("M7A_ACCOUNT_TAG") or "default")
     eff_browser = detect_system_browser_path(browser_path)
@@ -144,6 +206,7 @@ def install_cloud_hooks(
     orig_stop = CloudGameController.stop_game
     orig_close_all = CloudGameController.close_all_m7a_browser
     orig_get_args = CloudGameController._get_browser_arguments
+    orig_clean_at_exit = CloudGameController._clean_at_exit
 
     _HOOK_LOCK_STATE["originals"] = {
         "_prepare_browser_and_driver": orig_prepare,
@@ -151,6 +214,7 @@ def install_cloud_hooks(
         "stop_game": orig_stop,
         "close_all_m7a_browser": orig_close_all,
         "_get_browser_arguments": orig_get_args,
+        "_clean_at_exit": orig_clean_at_exit,
     }
 
     def hooked_prepare(self, browser_type: str, integrated: bool) -> tuple[str, str]:
@@ -161,6 +225,9 @@ def install_cloud_hooks(
             prof_dir = resolve_account_profile_dir(cfg_map["profile_root"], cfg_map.get("account_tag", "default"))
             prof_dir.mkdir(parents=True, exist_ok=True)
             self.user_profile_path = str(prof_dir)
+        # In external CDP mode, only chromedriver is required (browser binary is managed by BrowserHub).
+        if cfg_map.get("debugger_address") and d_path:
+            return b_path or "", d_path
         if b_path and d_path:
             if not getattr(self, "user_profile_path", None):
                 orig_root = os.path.abspath(self.BROWSER_INSTALL_PATH)
@@ -189,7 +256,16 @@ def install_cloud_hooks(
         cfg_map = _HOOK_LOCK_STATE["config"]
         dbg_addr = cfg_map.get("debugger_address", "")
         if not dbg_addr:
-            return orig_connect(self, headless_flag, connect_only=connect_only, preserve_existing=preserve_existing)
+            attached = orig_connect(self, headless_flag, connect_only=connect_only, preserve_existing=preserve_existing)
+            if self.driver is not None:
+                wrap_driver_with_io_lock(self.driver)
+            return attached
+
+        cdp_probe_target = cfg_map.get("cdp_url") or dbg_addr
+        if not probe_cdp_endpoint(cdp_probe_target, timeout=2.0):
+            raise CloudBrowserUnavailableError(
+                f"共享浏览器 CDP 未就绪 ({cdp_probe_target})，请确认 BrowserHub 已启动"
+            )
 
         from selenium import webdriver
         from selenium.webdriver.chrome.options import Options as ChromeOptions
@@ -209,9 +285,14 @@ def install_cloud_hooks(
         self._preserve_browser_on_exit = True
         self._attached_external_cdp = True
 
+        if not self._exit_cleanup_registered:
+            atexit.register(self._clean_at_exit)
+            self._exit_cleanup_registered = True
+
         self.log_info(f"正在通过共享 CDP 连接外部浏览器: {dbg_addr}")
         pause_ctl.checkpoint()
         self.driver = webdriver.Chrome(service=service, options=options)
+        wrap_driver_with_io_lock(self.driver)
         try:
             self._driver_pid = self.driver.service.process.pid
         except Exception:
@@ -226,14 +307,12 @@ def install_cloud_hooks(
             matched_handle = None
             for h in handles:
                 self.driver.switch_to.window(h)
-                cur = (self.driver.current_url or "").lower()
-                if "sr.mihoyo.com/cloud" in cur:
+                if url_matches_target(self.driver.current_url or "", target_url):
                     matched_handle = h
                     break
             if matched_handle is None and handles:
                 self.driver.switch_to.window(handles[0])
-            cur_url = (self.driver.current_url or "").lower()
-            if "sr.mihoyo.com/cloud" not in cur_url:
+            if not url_matches_target(self.driver.current_url or "", target_url):
                 self.driver.get(target_url)
                 self._wait_game_page_loaded()
         except Exception as nav_err:
@@ -248,7 +327,8 @@ def install_cloud_hooks(
                 "return !!window.localStorage.getItem('clgm_web_app_settings_hkrpg_cn');"
             )
             if not has_settings:
-                self._load_initial_local_storage()
+                if self._load_initial_local_storage():
+                    self._refresh_page()
         except Exception:
             pass
 
@@ -273,6 +353,14 @@ def install_cloud_hooks(
         self.log_info("已通过共享 CDP 接入云游戏浏览器")
         return True
 
+    def hooked_clean_at_exit(self) -> None:
+        cfg_map = _HOOK_LOCK_STATE["config"]
+        if getattr(self, "_attached_external_cdp", False) or cfg_map.get("debugger_address"):
+            # Always release chromedriver on process exit without killing BrowserHub's shared Chromium
+            self._release_attached_driver()
+            return
+        orig_clean_at_exit(self)
+
     def hooked_stop(self) -> bool:
         cfg_map = _HOOK_LOCK_STATE["config"]
         if getattr(self, "_attached_external_cdp", False) or cfg_map.get("debugger_address"):
@@ -285,6 +373,10 @@ def install_cloud_hooks(
             except Exception:
                 pass
             if self.driver is not None:
+                try:
+                    self.driver.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
+                except Exception:
+                    pass
                 try:
                     # Navigate away from cloud game to stop cloud playtime billing/session without killing BrowserHub
                     self.driver.get("about:blank")
@@ -305,6 +397,7 @@ def install_cloud_hooks(
     CloudGameController.stop_game = hooked_stop
     CloudGameController.close_all_m7a_browser = hooked_close_all
     CloudGameController._get_browser_arguments = hooked_get_args
+    CloudGameController._clean_at_exit = hooked_clean_at_exit
 
     _HOOK_LOCK_STATE["installed"] = True
     logger.info(
@@ -316,8 +409,47 @@ def install_cloud_hooks(
     return dict(_HOOK_LOCK_STATE["config"])
 
 
+def install_no_notify_hook() -> None:
+    """Suppress external notifications in memory when --no-notify is requested."""
+    if _HOOK_LOCK_STATE["notify_installed"]:
+        return
+    from module.notification.notification import Notification
+
+    _HOOK_LOCK_STATE["notify_originals"] = {
+        "notify": Notification.notify,
+        "flush_batch": Notification.flush_batch,
+    }
+
+    def _noop_notify(self, content: str = "", image: Any = None, level: str = "all", _image_already_processed: bool = False):
+        logger.debug("Notification suppressed (--no-notify): %s", (content or "")[:80])
+
+    def _noop_flush_batch(self, extra_content: str = "", level: str = "all"):
+        self._batch_mode = False
+        self._batch_messages.clear()
+        self._batch_images.clear()
+        self._batch_has_error = False
+        logger.debug("Batch notification flush suppressed (--no-notify)")
+
+    Notification.notify = _noop_notify
+    Notification.flush_batch = _noop_flush_batch
+    _HOOK_LOCK_STATE["notify_installed"] = True
+
+
+def uninstall_no_notify_hook() -> None:
+    """Restore original Notification methods."""
+    if not _HOOK_LOCK_STATE["notify_installed"]:
+        return
+    from module.notification.notification import Notification
+
+    for name, fn in _HOOK_LOCK_STATE["notify_originals"].items():
+        setattr(Notification, name, fn)
+    _HOOK_LOCK_STATE["notify_originals"] = {}
+    _HOOK_LOCK_STATE["notify_installed"] = False
+
+
 def uninstall_cloud_hooks() -> None:
     """Restore original CloudGameController methods (useful for unit tests)."""
+    uninstall_no_notify_hook()
     if not _HOOK_LOCK_STATE["installed"]:
         return
     from module.game.cloud import CloudGameController

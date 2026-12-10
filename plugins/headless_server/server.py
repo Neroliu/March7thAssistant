@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -104,10 +105,11 @@ class HeadlessApiService:
         self.runtime = runtime
         if access_token is not None:
             self.access_token = access_token.strip()
+        elif "M7A_ACCESS_TOKEN" in os.environ:
+            self.access_token = os.environ["M7A_ACCESS_TOKEN"].strip()
         else:
-            env_token = os.environ.get("M7A_ACCESS_TOKEN", "").strip()
             cfg_token = str((runtime.settings_store.get().get("server") or {}).get("access_token") or "").strip()
-            self.access_token = env_token or cfg_token
+            self.access_token = cfg_token
 
     def is_authorized(
         self,
@@ -453,7 +455,10 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
         if not _check_auth(request):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
         fmt = request.query_params.get("format", "jpeg")
-        quality = int(request.query_params.get("quality", "75"))
+        try:
+            quality = int(request.query_params.get("quality", "75"))
+        except ValueError:
+            return JSONResponse(envelope(False, "Invalid quality parameter"), status_code=400)
         width_raw = request.query_params.get("width")
         width = int(width_raw) if (width_raw and width_raw.isdigit()) else None
         status, data, media = await asyncio.to_thread(
@@ -479,9 +484,12 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
 
         async def event_gen():
             q = runtime.log_buffer.subscribe()
+            keepalive_interval = 15.0
+            last_emit = time.monotonic()
             try:
                 for entry in runtime.log_buffer.recent(limit=80):
                     yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                    last_emit = time.monotonic()
                 while not runtime.exit_event.is_set():
                     if await request.is_disconnected():
                         break
@@ -489,7 +497,11 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
                         while q:
                             entry = q.popleft()
                             yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                        last_emit = time.monotonic()
                     else:
+                        if (time.monotonic() - last_emit) >= keepalive_interval:
+                            yield ": keepalive\n\n"
+                            last_emit = time.monotonic()
                         await asyncio.sleep(0.3)
             finally:
                 runtime.log_buffer.unsubscribe(q)
@@ -581,11 +593,12 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                 self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 q = runtime.log_buffer.subscribe()
+                last_emit = time.monotonic()
                 try:
                     for entry in runtime.log_buffer.recent(limit=80):
                         self.wfile.write(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n".encode("utf-8"))
                     self.wfile.flush()
-                    import time
+                    last_emit = time.monotonic()
 
                     while not runtime.exit_event.is_set():
                         if q:
@@ -593,7 +606,12 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                                 entry = q.popleft()
                                 self.wfile.write(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n".encode("utf-8"))
                             self.wfile.flush()
+                            last_emit = time.monotonic()
                         else:
+                            if (time.monotonic() - last_emit) >= 15.0:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_emit = time.monotonic()
                             time.sleep(0.3)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
@@ -605,10 +623,15 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                 if not service.is_authorized(auth_header=auth, x_token_header=x_tok, query_token=query.get("token", "")):
                     self._send_json(401, envelope(False, "Unauthorized"))
                     return
+                try:
+                    quality = int(query.get("quality", "75"))
+                except ValueError:
+                    self._send_json(400, envelope(False, "Invalid quality parameter"))
+                    return
                 w = int(query["width"]) if query.get("width", "").isdigit() else None
                 st, data, media = service.get_screenshot_bytes(
                     fmt=query.get("format", "jpeg"),
-                    quality=int(query.get("quality", "75")),
+                    quality=quality,
                     width=w,
                 )
                 self._send_binary(st, data, media)

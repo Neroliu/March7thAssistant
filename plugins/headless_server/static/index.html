@@ -180,9 +180,11 @@
       <span id="badgeTask" class="badge">任务空闲</span>
     </div>
     <div class="toolbar">
-      <input id="tokenInput" type="password" placeholder="Access Token (可选)" style="width:170px" />
-      <button onclick="saveToken()">校验令牌</button>
-      <button onclick="refreshAll()">刷新状态</button>
+      <span id="authToolbar" class="row">
+        <input id="tokenInput" type="password" placeholder="Access Token (可选)" style="width:170px" />
+        <button onclick="saveToken()">校验令牌</button>
+      </span>
+      <button onclick="refreshAll({ reloadMeta: true })">刷新状态</button>
     </div>
   </header>
 
@@ -345,13 +347,18 @@
 
   <script>
     const TOKEN_KEY = 'm7a_access_token';
+    const IS_CGM_PROXIED = Boolean(window.__CGM_PROXIED__);
     let es = null;
     let tasksCache = [];
     let currentCfgSchema = null;
     let dragStart = null;
     let previewBusy = false;
+    let initialMetaLoaded = false;
 
-    function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+    function getToken() {
+      if (IS_CGM_PROXIED) return '';
+      return localStorage.getItem(TOKEN_KEY) || '';
+    }
     function toast(msg, isErr = false) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -400,7 +407,8 @@
       if (id === 'tasks') loadRuns();
     }
 
-    async function refreshAll() {
+    async function refreshAll(opts = {}) {
+      const reloadMeta = Boolean(opts.reloadMeta);
       try {
         const info = (await api('/api/app/system-info')).data;
         document.getElementById('badgeVer').textContent = 'M7A ' + (info.version || '-');
@@ -426,14 +434,21 @@
           ? `${task.current_task} (${task.elapsed_seconds}s)`
           : (task.last_error ? '失败: ' + task.last_error.slice(0, 28) : '空闲');
 
-        await loadTasks();
-        await loadSettings();
+        if (!initialMetaLoaded || reloadMeta) {
+          await loadTasks();
+          await loadSettings();
+          initialMetaLoaded = true;
+        }
       } catch (e) {
         toast('获取状态失败: ' + e.message, true);
       }
     }
 
     async function loadTasks() {
+      const existingChecks = document.querySelectorAll('.task-chk');
+      const prevChecked = existingChecks.length > 0
+        ? new Set(Array.from(document.querySelectorAll('.task-chk:checked')).map(el => el.value))
+        : null;
       const list = (await api('/api/tasks')).data || [];
       tasksCache = list;
       const box = document.getElementById('taskList');
@@ -442,12 +457,13 @@
       const prevSel = sel.value || 'power';
       sel.innerHTML = '';
       for (const t of list) {
+        const isChecked = prevChecked ? prevChecked.has(t.id) : (t.id === 'daily' || t.id === 'power');
         const div = document.createElement('div');
         div.className = 'task-item';
         div.innerHTML = `
           <div class="title">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-              <input type="checkbox" class="task-chk" value="${t.id}" ${t.id === 'daily' || t.id === 'power' ? 'checked' : ''} />
+              <input type="checkbox" class="task-chk" value="${t.id}" ${isChecked ? 'checked' : ''} />
               <span>${t.name}</span>
             </label>
             <button style="padding:2px 8px;font-size:11px" onclick="runSingle('${t.id}')">运行</button>
@@ -784,11 +800,16 @@
     }
     function clearLogs() { document.getElementById('logBox').innerHTML = ''; }
 
-    document.getElementById('tokenInput').value = getToken();
-    refreshAll();
+    if (IS_CGM_PROXIED) {
+      const authBar = document.getElementById('authToolbar');
+      if (authBar) authBar.style.display = 'none';
+    } else {
+      document.getElementById('tokenInput').value = getToken();
+    }
+    refreshAll({ reloadMeta: true });
     connectLogs();
     setInterval(() => refreshPreview(false), 2000);
-    setInterval(() => refreshAll(), 6000);
+    setInterval(() => refreshAll({ reloadMeta: false }), 6000);
   </script>
 </body>
 </html>

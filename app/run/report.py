@@ -12,6 +12,8 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, FluentIcon as FIF, IconWidg
                             MessageBoxBase, PlainTextEdit, PushButton, SubtitleLabel)
 
 from app.common.mascot import Mascot, load_mascot
+from app.common.notice import NoticeEvent
+from app.components.notice_bar import show_notice
 from app.overview.style import format_duration
 from app.overview.widgets import ElidedLabel, Pill
 from app.pages import style
@@ -85,7 +87,7 @@ def environment_text(environment):
         scale = display.get("scale_percent")
         parts.append(str(display["screen"]).replace("x", "×") + (f" {scale}%" if scale else ""))
     mode = game.get("run_mode")
-    modes = {"local": tr("本地客户端"), "cloud": tr("云·星穹铁道"), "adb": tr("安卓设备")}
+    modes = {"local": tr("本地客户端"), "cloud": tr("云·星穹铁道"), "adb": tr("安卓设备"), "playcover": tr("PlayCover")}
     clients = {"cn": tr("官服"), "global": tr("国际服"), "bilibili": tr("B 服"), "cloud": tr("云·星穹铁道")}
     if mode in modes:
         parts.append(modes[mode])
@@ -197,7 +199,8 @@ class ReportController(QObject):
     def _submitFailed(self, run_id, problem):
         self.sending = None
         if not self._shown(run_id):
-            InfoBar.error(tr("上报没有完成"), problem_text(problem), duration=-1, parent=self.window_)
+            show_notice(NoticeEvent.FAILED.level, problem_text(problem), title=tr("上报没有完成"),
+                        duration=-1, parent=self.window_)
 
 
 def open_report(window, run_id=None):

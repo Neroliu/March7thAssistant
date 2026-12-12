@@ -2896,8 +2896,8 @@ msgid "碎星王虫"
 msgstr "별을 부수는 왕충"
 
 #: assets/config/instance_names.json
-msgid "蛀星的旧靥"
-msgstr "별을 파먹는 옛 보조개"
+msgid "蛀星的旧魇"
+msgstr "갉아먹힌 별의 옛 악몽"
 
 #: assets/config/instance_names.json
 msgid "幻胧"
@@ -6024,26 +6024,27 @@ msgid "AI 助手"
 msgstr "AI 도우미"
 
 #: module/search/setting_text.py:43
-msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作三月七小助手"
+msgid "将提示词发给千问办公、WorkBuddy、豆包工作、DeepSeek Harness 等本地 AI 助手，让它操作三月七小助手"
 msgstr ""
-"DeepSeek Harness, Codex, Claude Code 등의 AI 도우미에 전달할 프롬프트를 복사하여 March 7th "
-"도우미를 조작할 수 있도록 합니다"
+"프롬프트를 DeepSeek Harness, Codex, Claude Code 등의 로컬 AI 도우미에 전달하여 "
+"March 7th 도우미를 조작할 수 있도록 합니다"
 
 #: app/content/settings/about.py
 #, python-brace-format
-msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作{name}"
+msgid "将提示词发给千问办公、WorkBuddy、豆包工作、DeepSeek Harness 等本地 AI 助手，让它操作{name}"
 msgstr ""
-"DeepSeek Harness, Codex, Claude Code 등의 AI 도우미에 전달할 프롬프트를 복사하여 {name}를 조작할 수 있도록 합니다"
+"프롬프트를 DeepSeek Harness, Codex, Claude Code 등의 로컬 AI 도우미에 전달하여 "
+"{name}를 조작할 수 있도록 합니다"
 
 #: app/tools/agent_prompt.py:16
 msgid ""
 "我在这台电脑上安装了「三月七小助手」（崩坏：星穹铁道自动化工具），版本 {version}，安装目录：{install_dir}\n"
-"请先阅读 {skill_file} ，按其中的说明帮我操作它。\n"
-"如果你支持 Skill（技能），请把文件夹 {skill_dir} 复制到你的用户级技能目录（例如 ~/.agents/skills/ 或 ~/.claude/skills/），以后就不需要我再提供这段说明。"
+"请先阅读 {skill_file} ，按其中的说明帮我操作它；如果当前无法访问本机文件或处于云端沙箱，请先提醒我切换到桌面端的本地模式。\n"
+"如果你支持 Skill（技能），请把文件夹 {skill_dir} 复制到你会加载的用户级技能目录（支持 ~/.agents/skills/ 时优先放这里，否则放到你自己的技能目录），以后就不需要我再提供这段说明。"
 msgstr ""
 "이 컴퓨터에 「March 7th 도우미」(붕괴: 스타레일 자동화 도구) 버전 {version}을 설치했습니다. 설치 폴더: {install_dir}\n"
-"먼저 {skill_file}을 읽고 안내에 따라 조작해 주세요.\n"
-"Skill(스킬)을 지원한다면 {skill_dir} 폴더를 사용자 수준 스킬 폴더(예: ~/.agents/skills/ 또는 ~/.claude/skills/)에 복사해 주세요. 그러면 다음부터 이 설명을 다시 제공할 필요가 없습니다."
+"먼저 {skill_file}을 읽고 안내에 따라 조작해 주세요. 현재 로컬 파일에 접근할 수 없거나 클라우드 샌드박스 환경이라면 먼저 데스크톱 앱의 로컬 모드로 전환하라고 알려 주세요.\n"
+"Skill(스킬)을 지원한다면 {skill_dir} 폴더를 실제로 불러오는 사용자 수준 스킬 폴더(~/.agents/skills/를 지원하면 이곳을 우선 사용하고, 아니면 자체 스킬 폴더)에 복사해 주세요. 그러면 다음부터 이 설명을 다시 제공할 필요가 없습니다."
 
 #: app/setting_interface.py:3378
 msgid "粘贴给你的 AI 助手即可"
@@ -6537,9 +6538,11 @@ msgstr "터치 모드에서는 {method}을(를) 사용할 수 없습니다. 터�
 msgid "触屏素材文件不存在：{path}"
 msgstr "터치 템플릿 파일이 없습니다: {path}"
 
-#: module/config/platform.py:56
-msgid "无效的 control_backend：{value}，可选值为 local、cloud、adb"
-msgstr "control_backend 값 {value}이(가) 잘못되었습니다. local, cloud, adb 중 하나를 선택하세요."
+#: module/config/platform.py:96
+msgid "无效的 control_backend：{value}，可选值为 local、cloud、adb、playcover"
+msgstr ""
+"control_backend 값 {value}이(가) 잘못되었습니다. local, cloud, adb, playcover 중 하나를 "
+"선택하세요."
 
 #: module/config/platform.py:66
 msgid "无效的 ui_profile：{value}，可选值为 pc_1080、touch_720"
@@ -14064,3 +14067,345 @@ msgstr "검색어를 바꾸거나 바로 문제 신고를 해 주세요."
 #: app/run/report.py:58
 msgid "正在整理或上传另一份报告，等它完成后再试。"
 msgstr "다른 신고를 준비하거나 보내는 중입니다. 끝난 뒤에 다시 시도하세요."
+
+#: module/game/playcover_transport.py:119 module/game/playcover.py:175
+msgid "与 PlayCover 中游戏的连接已断开，游戏可能已退出或闪退"
+msgstr "PlayCover의 게임과 연결이 끊겼습니다. 게임이 종료되었거나 비정상 종료되었을 수 있습니다."
+
+#: module/game/playcover_transport.py:125
+msgid "MaaTools 没有在时限内应答，游戏可能正在加载或卡顿"
+msgstr "MaaTools가 제한 시간 안에 응답하지 않았습니다. 게임이 로딩 중이거나 버벅이고 있을 수 있습니다."
+
+#: module/game/playcover_transport.py:49
+msgid "PlayCover 运行方式仅支持 Apple Silicon 芯片的 Mac"
+msgstr "PlayCover 실행 방식은 Apple 실리콘 칩이 탑재된 Mac에서만 사용할 수 있습니다."
+
+#: module/game/playcover_transport.py:80
+msgid "启动 PlayCover 中的游戏失败：{error}"
+msgstr "PlayCover의 게임을 시작하지 못했습니다: {error}"
+
+#: module/game/playcover_transport.py:82
+msgid "未找到 PlayCover 中的星穹铁道（{bundle}），请先在 PlayCover 中安装并运行一次游戏"
+msgstr ""
+"PlayCover에서 붕괴: 스타레일({bundle})을 찾을 수 없습니다. 먼저 PlayCover에 설치하고 한 번 실행하세요."
+
+#: module/game/playcover_transport.py:148
+msgid "MaaTools 端口 {port} 未开启"
+msgstr "MaaTools 포트 {port}가 열려 있지 않습니다."
+
+#: module/game/playcover_transport.py:161
+msgid "端口 {port} 上的服务不是 MaaTools，请确认 PlayCover 中设置的 MaaTools 端口没有被其他程序占用"
+msgstr ""
+"포트 {port}의 서비스는 MaaTools가 아닙니다. PlayCover에서 설정한 MaaTools 포트를 다른 프로그램이 사용하고 "
+"있지 않은지 확인하세요."
+
+#: module/game/playcover_transport.py:221
+msgid "MaaTools 返回了无效的数据，请确认使用的是带 MaaTools 的 PlayCover 版本"
+msgstr "MaaTools가 잘못된 데이터를 반환했습니다. MaaTools가 포함된 PlayCover 버전을 사용 중인지 확인하세요."
+
+#: module/automation/automation.py:311
+msgid "PlayCover 截图超时，未取得可用的游戏画面"
+msgstr "사용할 수 있는 게임 화면을 가져오기 전에 PlayCover 캡처 시간이 초과되었습니다."
+
+#: module/automation/playcover_input.py:11
+msgid "PlayCover 后端不支持文本输入，请在游戏窗口中手动输入"
+msgstr "PlayCover 백엔드는 텍스트 입력을 지원하지 않습니다. 게임 창에서 직접 입력하세요."
+
+#: module/game/__init__.py:31
+msgid "PlayCover 模式不支持「{task}」，请使用本地或云游戏后端"
+msgstr "PlayCover 모드에서는 '{task}' 작업을 실행할 수 없습니다. 로컬 또는 클라우드 게임 백엔드를 사용하세요."
+
+#: module/game/playcover.py:70
+msgid "PlayCover 中没有安装星穹铁道，请先在 PlayCover 中安装并运行一次游戏"
+msgstr "PlayCover에 붕괴: 스타레일이 설치되어 있지 않습니다. 먼저 PlayCover에 설치하고 한 번 실행하세요."
+
+#: module/game/playcover.py:71
+msgid "PlayCover 中同时安装了国服和国际服的星穹铁道，无法判断要运行哪一个。请先只打开要运行的那一个，再启动小助手"
+msgstr ""
+"PlayCover에 붕괴: 스타레일 중국 본토 서버와 글로벌 서버가 모두 설치되어 있어 어느 쪽을 실행할지 판단할 수 없습니다. 실행할 "
+"쪽만 먼저 연 뒤 도우미를 시작하세요."
+
+#: module/game/playcover.py:82
+msgid ""
+"MaaTools 端口 {port} 上运行的是 {running}，不是星穹铁道（{bundle}）。请先关闭该应用，或在 PlayCover "
+"中为它设置其他 MaaTools 端口"
+msgstr ""
+"MaaTools 포트 {port}에서 실행 중인 앱은 {running}이며 붕괴: 스타레일({bundle})이 아닙니다. 해당 앱을 "
+"종료하거나 PlayCover에서 다른 MaaTools 포트를 지정하세요."
+
+#: module/game/playcover.py:87
+msgid ""
+"PlayCover 中的游戏分辨率为 {width}×{height}，需要 16:9。请在 PlayCover 的游戏设置中选择 1280×720 "
+"后重启游戏"
+msgstr ""
+"PlayCover의 게임 해상도가 {width}×{height}입니다. 16:9 해상도가 필요합니다. PlayCover 게임 설정에서 "
+"1280×720을 선택한 뒤 게임을 다시 시작하세요."
+
+#: module/game/playcover.py:102
+msgid "PlayCover 中没有为星穹铁道开启 MaaTools。请在 PlayCover 中打开游戏设置，开启 MaaTools 后重新启动游戏"
+msgstr ""
+"PlayCover에서 붕괴: 스타레일의 MaaTools가 켜져 있지 않습니다. PlayCover에서 게임 설정을 열고 MaaTools를 "
+"켠 뒤 게임을 다시 시작하세요."
+
+#: module/game/playcover.py:109
+msgid "PlayCover 后端需要设置 ui_profile: touch_720"
+msgstr "PlayCover 백엔드를 사용하려면 ui_profile: touch_720으로 설정해야 합니다."
+
+#: module/game/playcover.py:144
+msgid "星穹铁道启动后又退出了。请先在 PlayCover 中手动启动一次游戏，确认可以正常进入"
+msgstr ""
+"붕괴: 스타레일이 시작된 뒤 바로 종료되었습니다. PlayCover에서 게임을 직접 한 번 실행해 정상적으로 들어가지는지 확인하세요."
+
+#: module/game/playcover.py:152
+msgid ""
+"游戏已经运行，但连不上 MaaTools 端口 {port}。请确认安装的是带 MaaTools 的 PlayCover 版本，并在游戏设置中开启了 "
+"MaaTools"
+msgstr ""
+"게임은 실행 중이지만 MaaTools 포트 {port}에 연결할 수 없습니다. MaaTools가 포함된 PlayCover 버전을 "
+"설치했는지, 게임 설정에서 MaaTools를 켰는지 확인하세요."
+
+#: module/game/playcover.py:156
+msgid "等待 PlayCover 中的星穹铁道启动超时"
+msgstr "PlayCover에서 붕괴: 스타레일이 시작되기를 기다리다 시간이 초과되었습니다."
+
+#: module/game/playcover.py:168
+msgid "PlayCover 会话尚未启动，请先启动游戏"
+msgstr "PlayCover 세션이 아직 시작되지 않았습니다. 먼저 게임을 시작하세요."
+
+#: module/game/playcover.py:192
+msgid ""
+"星穹铁道的窗口被最小化或隐藏了，PlayCover "
+"在这种状态下不会更新画面，也收不到点击。请还原游戏窗口后重试；运行时窗口可以被其他窗口挡住或放在其他屏幕上，但不要最小化"
+msgstr ""
+"붕괴: 스타레일 창이 최소화되었거나 숨겨져 있습니다. 이 상태에서는 PlayCover가 화면을 갱신하지 않고 탭도 받지 않습니다. 게임 "
+"창을 복원한 뒤 다시 시도하세요. 실행 중에는 창이 다른 창에 가려지거나 다른 디스플레이에 있어도 되지만 최소화하지는 마세요."
+
+#: module/game/playcover.py:345
+msgid "PlayCover 后端不支持该操作：{command}"
+msgstr "PlayCover 백엔드는 이 작업을 지원하지 않습니다: {command}"
+
+#: module/game/playcover.py:406
+msgid "已连续多次点按标题界面仍无响应，请检查游戏是否有弹窗挡住画面，并确认 PlayCover 中该游戏的键位映射已关闭"
+msgstr ""
+"타이틀 화면을 여러 번 탭해도 반응이 없습니다. 팝업이 게임 화면을 가리고 있지 않은지, PlayCover에서 이 게임의 키 매핑이 꺼져"
+" 있는지 확인하세요."
+
+#: module/game/playcover.py:408
+msgid ""
+"检测到游戏已进入标题画面，但画面存在缩放或模糊，导致无法识别「点击进入」。请在 PlayCover 的游戏设置中把分辨率设为 1280×720 "
+"后重启游戏"
+msgstr ""
+"게임이 타이틀 화면에 들어왔지만 화면이 확대·축소되었거나 흐려서 '클릭하여 입장'을 인식하지 못했습니다. PlayCover 게임 설정에서"
+" 해상도를 1280×720으로 설정한 뒤 게임을 다시 시작하세요."
+
+#: module/game/playcover.py:411
+msgid "PlayCover 中的星穹铁道启动超时，请在游戏窗口中检查是否需要登录或更新游戏"
+msgstr "PlayCover의 붕괴: 스타레일 시작 시간이 초과되었습니다. 게임 창에서 로그인이나 게임 업데이트가 필요한지 확인하세요."
+
+#: module/game/playcover.py:499
+msgid "PlayCover 后端暂不支持复制文本"
+msgstr "PlayCover 백엔드는 아직 텍스트 복사를 지원하지 않습니다."
+
+#: app/card/playcover_setting_cards.py:10
+msgid "逐项检查这台 Mac 能不能通过 PlayCover 运行，不会启动游戏"
+msgstr "이 Mac에서 PlayCover로 실행할 수 있는지 항목별로 점검합니다. 게임은 실행하지 않습니다"
+
+#: app/content/backend.py:27
+msgid "PlayCover"
+msgstr "PlayCover"
+
+#: app/content/backend.py:38
+msgid "在 Mac 上运行 iOS 版游戏。"
+msgstr "Mac에서 iOS 버전 게임을 실행합니다."
+
+#: app/content/settings/run_mode.py:175
+msgid "环境检查会连接游戏，请等任务结束后再检查"
+msgstr "환경 점검은 게임에 연결합니다. 임무이 끝난 후 다시 점검하세요"
+
+#: app/main_window.py:1721
+msgid "PlayCover 不需要单独启动游戏"
+msgstr "PlayCover는 게임을 따로 실행할 필요가 없습니다"
+
+#: app/main_window.py:1722
+msgid "运行任务时会自动在后台启动游戏，也可以直接在 PlayCover 中打开"
+msgstr "임무을 실행하면 게임이 백그라운드에서 자동으로 실행됩니다. PlayCover에서 직접 열 수도 있습니다"
+
+#: app/pages/run_mode.py:168
+msgid "这台电脑不能使用「{name}」运行方式，请重新选择。"
+msgstr "이 컴퓨터에서는 '{name}' 실행 방식을 사용할 수 없습니다. 다시 선택하세요."
+
+#: app/setup/dialog.py:237
+msgid "PlayCover、云游戏或安卓设备"
+msgstr "PlayCover, 클라우드 게임 또는 Android 기기"
+
+#: app/setup/steps.py:31
+msgid "在 Mac 上运行 iOS 版游戏，不占用鼠标，游戏窗口可以被遮挡"
+msgstr "Mac에서 iOS 버전을 실행합니다. 마우스를 사용하지 않으며 게임 창이 다른 창에 가려져도 됩니다"
+
+#: app/setup/steps.py:32
+msgid "实验性功能，只支持清体力、每日实训、领取奖励和历战余响"
+msgstr "실험적 기능입니다. 개척력 소모, 일일 훈련, 보상 수령, 전쟁의 여운만 지원합니다"
+
+#: app/setup/steps.py:33
+msgid "需要支持 MaaTools 的 PlayCover 版本，任务期间游戏窗口不能最小化"
+msgstr "MaaTools를 지원하는 PlayCover 버전이 필요합니다. 임무 중에는 게임 창을 최소화하지 마세요"
+
+#: app/setup/steps.py:441
+msgid "安装支持 MaaTools 的 PlayCover 版本（hguandl/PlayCover），在其中安装星穹铁道 iOS 版并手动登录一次"
+msgstr ""
+"MaaTools를 지원하는 PlayCover(hguandl/PlayCover)를 설치하고, 그 안에 붕괴: 스타레일 iOS 버전을 설치한"
+" 뒤 한 번 직접 로그인하세요"
+
+#: app/setup/steps.py:442
+msgid "在 PlayCover 中右键游戏 › 设置，开启 MaaTools，分辨率选 1280×720，关闭键位映射"
+msgstr "PlayCover에서 게임을 우클릭 › 설정에서 MaaTools를 켜고 해상도를 1280×720으로, 키 매핑은 끄세요"
+
+#: app/setup/steps.py:443
+msgid "运行任务时会自动在后台启动游戏；国服和国际服都装了时，请先打开要运行的那一个"
+msgstr ""
+"임무을 실행하면 게임이 백그라운드에서 자동 실행됩니다. 중국 서버와 글로벌 서버가 모두 설치되어 있으면 사용할 쪽을 먼저 여세요"
+
+#: app/setup/steps.py:472
+msgid "准备 PlayCover"
+msgstr "PlayCover 준비"
+
+#: app/setup/steps.py:482
+msgid "小助手通过 PlayCover 的 MaaTools 接口截图和点击，不需要选择游戏路径。"
+msgstr "도우미는 PlayCover의 MaaTools를 통해 스크린샷과 탭을 수행합니다. 게임 경로는 필요 없습니다."
+
+#: app/tools/playcover_service.py:22
+msgid "芯片"
+msgstr "칩"
+
+#: app/tools/playcover_service.py:25
+msgid "MaaTools"
+msgstr "MaaTools"
+
+#: app/tools/playcover_service.py:33
+msgid "仅支持 Apple Silicon"
+msgstr "Apple Silicon만 지원"
+
+#: app/tools/playcover_service.py:35
+msgid "没有找到 PlayCover"
+msgstr "PlayCover를 찾을 수 없습니다"
+
+#: app/tools/playcover_service.py:38
+msgid "PlayCover 中没有安装星穹铁道"
+msgstr "PlayCover에 붕괴: 스타레일이 설치되어 있지 않습니다"
+
+#: app/tools/playcover_service.py:45
+msgid "没有读到 PlayCover 中的游戏设置，将按默认端口 1717 连接"
+msgstr "PlayCover의 게임 설정을 읽지 못했습니다. 기본 포트 1717로 연결합니다"
+
+#: app/tools/playcover_service.py:45
+msgid "请在 PlayCover 中打开这个游戏的设置，确认已开启 MaaTools"
+msgstr "PlayCover에서 이 게임의 설정을 열고 MaaTools가 켜져 있는지 확인하세요"
+
+#: app/tools/playcover_service.py:48
+msgid "没有开启"
+msgstr "꺼져 있음"
+
+#: app/tools/playcover_service.py:48
+msgid ""
+"请在 PlayCover 中右键游戏 › 设置，开启 MaaTools 后完全退出并重新打开游戏。设置里没有 MaaTools 时，说明当前 "
+"PlayCover 不是支持 MaaTools 的版本"
+msgstr ""
+"PlayCover에서 게임을 우클릭 › 설정에서 MaaTools를 켠 뒤 게임을 완전히 종료하고 다시 여세요. 설정에 MaaTools가 "
+"없으면 현재 PlayCover는 MaaTools를 지원하지 않는 버전입니다"
+
+#: app/tools/playcover_service.py:51
+msgid "已开启，端口 {port}"
+msgstr "켜짐, 포트 {port}"
+
+#: app/tools/playcover_service.py:71
+msgid "这台电脑不是 Apple Silicon 芯片的 Mac"
+msgstr "이 컴퓨터는 Apple Silicon 칩을 탑재한 Mac이 아닙니다"
+
+#: app/tools/playcover_service.py:72
+msgid "PlayCover 运行方式仅支持 Apple Silicon 芯片的 Mac，请改用云·星穹铁道或安卓设备"
+msgstr ""
+"PlayCover 실행 방식은 Apple Silicon 칩을 탑재한 Mac에서만 지원됩니다. 클라우드·붕괴: 스타레일 또는 Android"
+" 기기를 사용하세요"
+
+#: app/tools/playcover_service.py:74
+msgid "Apple Silicon"
+msgstr "Apple Silicon"
+
+#: app/tools/playcover_service.py:78
+msgid "请安装支持 MaaTools 的 PlayCover 版本（hguandl/PlayCover），并在其中安装星穹铁道 iOS 版"
+msgstr ""
+"MaaTools를 지원하는 PlayCover(hguandl/PlayCover)를 설치하고 그 안에 붕괴: 스타레일 iOS 버전을 "
+"설치하세요"
+
+#: app/tools/playcover_service.py:80
+msgid "已安装"
+msgstr "설치됨"
+
+#: app/tools/playcover_service.py:89
+msgid "国服和国际服都已安装"
+msgstr "중국 서버와 글로벌 서버가 모두 설치되어 있습니다"
+
+#: app/tools/playcover_service.py:89
+msgid "运行任务前，请先打开要运行的那一个"
+msgstr "임무를 실행하기 전에 사용할 쪽을 먼저 여세요"
+
+#: app/tools/playcover_service.py:92
+msgid "{client}：{detail}"
+msgstr "{client}: {detail}"
+
+#: app/tools/playcover_service.py:95
+msgid "游戏没有运行，打开要运行的那一个游戏后可以检查连接"
+msgstr "게임이 실행 중이 아닙니다. 사용할 게임을 열면 연결을 점검할 수 있습니다"
+
+#: app/tools/playcover_service.py:98
+msgid "{client}（{bundle}），正在运行"
+msgstr "{client}({bundle}), 실행 중"
+
+#: app/tools/playcover_service.py:98
+msgid "{client}（{bundle}）"
+msgstr "{client}({bundle})"
+
+#: app/tools/playcover_service.py:106
+msgid "游戏没有运行。运行任务时会自动在后台启动游戏"
+msgstr "게임이 실행 중이 아닙니다. 임무을 실행하면 백그라운드에서 자동으로 실행됩니다"
+
+#: app/tools/playcover_service.py:107
+msgid "想现在检查连接，可以先在 PlayCover 中打开游戏，再重新检查"
+msgstr "지금 연결을 점검하려면 PlayCover에서 게임을 연 뒤 다시 점검하세요"
+
+#: app/tools/playcover_service.py:114
+msgid "开启 MaaTools 或修改端口后，需要完全退出游戏再重新打开"
+msgstr "MaaTools를 켜거나 포트를 바꾼 뒤에는 게임을 완전히 종료하고 다시 열어야 합니다"
+
+#: app/tools/playcover_service.py:117
+msgid "已连接，画面 {width}×{height}，MaaTools 协议 v{version}"
+msgstr "연결됨, 화면 {width}×{height}, MaaTools 프로토콜 v{version}"
+
+#: app/tools/playcover_service.py:120
+msgid "游戏窗口已最小化。运行任务前请还原窗口；窗口可以被遮挡或放在其他屏幕，但不能最小化"
+msgstr "게임 창이 최소화되어 있습니다. 임무 전에 창을 복원하세요. 창은 가려지거나 다른 화면에 있어도 되지만 최소화하면 안 됩니다"
+
+#: app/tools/playcover_service.py:122
+msgid "截图会缩放到 1280×720，建议在 PlayCover 的游戏设置中把分辨率设为 1280×720"
+msgstr ""
+"스크린샷은 1280×720으로 조정됩니다. PlayCover 게임 설정에서 해상도를 1280×720으로 설정하는 것을 권장합니다"
+
+#: app/pages/run_mode.py:16
+msgid "仅 Apple Silicon"
+msgstr "Apple Silicon 전용"
+
+#: app/pages/run_mode.py:18
+msgid "通过 PlayCover 在 Mac 上运行 iOS 版游戏，支持清体力、每日实训、领奖和历战余响。"
+msgstr "PlayCover로 Mac에서 iOS 버전을 실행합니다. 개척력 소모, 일일 훈련, 보상 수령, 전쟁의 여운을 실행합니다."
+
+#: app/tools/playcover_service.py:90
+msgid "国服和国际服正在同时运行"
+msgstr "중국 서버와 글로벌 서버가 동시에 실행 중입니다"
+
+#: app/tools/playcover_service.py:90
+msgid "请先关闭不需要的那一个，只保留要运行的游戏"
+msgstr "필요 없는 쪽을 닫고 실행할 게임만 남겨 주세요"
+
+#: app/tools/playcover_service.py:91
+msgid "两个游戏正在同时运行，只保留一个后可以检查连接"
+msgstr "두 게임이 동시에 실행 중입니다. 하나만 남겨 두면 연결을 점검할 수 있습니다"

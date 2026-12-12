@@ -20,13 +20,8 @@ jobs:
     steps:
       - name: Merge upstream main into fork
         env:
-          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
         run: |
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "::error::SYNC_PAT is not configured. Create a fine-grained PAT with Contents: read/write and Workflows: read/write for this fork."
-            exit 1
-          fi
-
           gh api \
             --method POST \
             -H "Accept: application/vnd.github+json" \

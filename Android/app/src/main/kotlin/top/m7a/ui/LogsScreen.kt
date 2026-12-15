@@ -58,11 +58,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import top.m7a.GameClient
+import top.m7a.GameState
 import top.m7a.LogCategory
 import top.m7a.LogEntry
 import top.m7a.LogLevel
-import top.m7a.Privilege
 import top.m7a.R
 import top.m7a.RunRecord
 import top.m7a.TaskPhase
@@ -72,7 +71,7 @@ private enum class LogsSection { LOG, HELP }
 
 /** 只有出错时才在日志页顶部显示版本和机型，方便截图反馈；重新开始任务、成功或主动停止后隐藏。 */
 internal fun shouldShowRunEnvironment(state: TaskState, lastRun: RunRecord?): Boolean {
-    if (lastRun == null || state.busy) return false
+    if (lastRun == null || lastRun.environment.isEmpty() || state.busy) return false
     return when (state.phase) {
         TaskPhase.FAILED -> true
         TaskPhase.SUCCEEDED, TaskPhase.STOPPED -> false
@@ -122,18 +121,21 @@ internal fun LogsScreen(
         Spacer(Modifier.height(12.dp))
         when (section) {
             LogsSection.LOG -> LogList(state, logs) {
-                helpTarget = state.errorCode
+                helpTarget = state.noticeCode
                 section = LogsSection.HELP
             }
-            LogsSection.HELP -> HelpList(
-                state.errorCode, helpTarget, state.shizukuAndroid17Warning, state.config.gameClient,
-                state.privilege, device, state.shizukuStopped, state.shizukuStopRisk,
-            ) {
+            LogsSection.HELP -> HelpList(state, helpTarget, device) {
                 navigator.open(SubPage.FEEDBACK)
             }
         }
     }
 }
+
+/** 本轮的手动操作有识别结果，其他帮助条目不能借用本轮的窗口状态。 */
+internal fun TaskState.logErrorInfo(code: String? = noticeCode) = errorInfo(
+    code, shizukuStopped = shizukuStopped && code == noticeCode, shizukuStopRisk = shizukuStopRisk,
+    game = if (code == noticeCode) game else GameState.OFF,
+)
 
 @Composable
 private fun LogList(state: TaskState, logs: List<LogEntry>, onHelp: () -> Unit) {
@@ -148,25 +150,27 @@ private fun LogList(state: TaskState, logs: List<LogEntry>, onHelp: () -> Unit) 
         val term = query.trim()
         entries.filter { (level == null || it.level == level) && it.message.contains(term, ignoreCase = true) }
     }
-    val error = errorInfo(state.errorCode, shizukuStopped = state.shizukuStopped, shizukuStopRisk = state.shizukuStopRisk)
-        .takeUnless { state.busy }
+    val error = state.logErrorInfo().takeUnless { state.busy }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (error != null) {
             // 日志页把空间留给日志，处理步骤放在「常见问题」里。
+            val result = state.runNotice
+            val level = result?.level ?: NoticeLevel.ERROR
+            val colors = level.tone.colors()
             Row(
-                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).background(scheme.errorContainer)
+                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).background(colors.container)
                     .clickable(role = Role.Button, onClick = onHelp).heightIn(min = 48.dp).padding(start = 14.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(M7Icons.Error, null, Modifier.size(20.dp), tint = scheme.error)
+                Icon(level.icon, null, Modifier.size(20.dp), tint = colors.accent)
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    tr(error.title), Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleSmall, color = scheme.onErrorContainer,
+                    if (result == RunNotice.PARTIAL) tr(R.string.home_partial, state.failedStepCount) else tr(error.title),
+                    Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, color = colors.content,
                 )
-                Text(tr(R.string.logs_see_fix), style = MaterialTheme.typography.labelLarge, color = scheme.error)
-                Icon(M7Icons.ChevronRight, null, tint = scheme.error)
+                Text(tr(R.string.logs_see_fix), style = MaterialTheme.typography.labelLarge, color = colors.accent)
+                Icon(M7Icons.ChevronRight, null, tint = colors.accent)
             }
         }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -352,29 +356,26 @@ private fun SearchField(value: String, onChange: (String) -> Unit, modifier: Mod
 
 @Composable
 private fun HelpList(
-    current: String?,
+    state: TaskState,
     target: String?,
-    shizukuAndroid17Warning: Boolean,
-    client: GameClient,
-    privilege: Privilege,
     device: DeviceInfo,
-    shizukuStopped: Boolean,
-    shizukuStopRisk: Boolean,
     onReport: () -> Unit,
 ) {
-    val currentTitle = errorInfo(current, shizukuStopped = shizukuStopped, shizukuStopRisk = shizukuStopRisk)?.title
-    val targetTitle = errorInfo(target)?.title
+    val current = state.noticeCode
+    val currentTitle = state.logErrorInfo()?.title
+    val result = state.runNotice
+    val targetTitle = state.logErrorInfo(target)?.title
     // 共用同一条说明的错误码只列一次，也按说明匹配跳转目标。
-    val codes = remember(current, target) {
+    val codes = remember(current, target, currentTitle, targetTitle) {
         val known = commonErrors.toMutableList()
         for (code in listOfNotNull(target, current)) {
-            val title = errorInfo(code)?.title
-            if (known.none { errorInfo(it)?.title == title }) known.add(0, code)
+            val title = state.logErrorInfo(code)?.title
+            if (known.none { state.logErrorInfo(it)?.title == title }) known.add(0, code)
         }
         known
     }
     // 第 0 项是说明，直接浏览时从这里开始。
-    val first = codes.indexOfFirst { targetTitle != null && errorInfo(it)?.title == targetTitle } + 1
+    val first = codes.indexOfFirst { targetTitle != null && state.logErrorInfo(it)?.title == targetTitle } + 1
     val list = rememberLazyListState(initialFirstVisibleItemIndex = first)
     LazyColumn(
         Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(bottom = 16.dp),
@@ -386,25 +387,28 @@ private fun HelpList(
         items(codes, key = { it }) { code ->
             val info = errorInfo(
                 code,
-                shizukuAndroid17Warning = shizukuAndroid17Warning,
-                client = client,
-                privilege = privilege,
+                shizukuAndroid17Warning = state.shizukuAndroid17Warning,
+                client = state.config.gameClient,
+                privilege = state.privilege,
                 honor = device.honor,
                 oplus = device.oplus,
                 miui = device.miui,
                 // 只有本次遇到的这一条按这一轮的情况细分，其余条目是通用说明。
-                shizukuStopped = shizukuStopped && code == current,
-                shizukuStopRisk = shizukuStopRisk,
+                game = if (code == current) state.game else GameState.OFF,
+                shizukuStopped = state.shizukuStopped && code == current,
+                shizukuStopRisk = state.shizukuStopRisk,
             ) ?: return@items
             val active = currentTitle == info.title
-            var open by rememberSaveable { mutableStateOf(active || targetTitle == info.title) }
+            var open by rememberSaveable(active, info.title) { mutableStateOf(active || targetTitle == info.title) }
             PanelCard(onClick = { open = !open }, padding = PaddingValues(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         if (active) {
-                            StatusPill(tr(R.string.help_current), Tone.ERROR, Modifier.padding(bottom = 6.dp))
+                            val level = result?.level ?: NoticeLevel.ERROR
+                            StatusPill(tr(R.string.help_current), level.tone, Modifier.padding(bottom = 6.dp), indicator = level.icon)
                         }
-                        Text(tr(info.title), style = MaterialTheme.typography.titleMedium)
+                        val title = if (active && result == RunNotice.PARTIAL) result.pill else info.title
+                        Text(tr(title), style = MaterialTheme.typography.titleMedium)
                     }
                     Icon(
                         M7Icons.ExpandMore, null, Modifier.rotate(if (open) 180f else 0f),

@@ -1,5 +1,6 @@
 """总览顶部的问候区：状态胶囊、标题、说明、运行阶段、操作按钮，右侧是 Q 版小人和星轨背景。"""
 import math
+import sys
 
 from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QElapsedTimer, QEvent, QPoint, QPointF, QRect, QRectF, \
     QSize, Qt, QTimer, QVariantAnimation, Signal
@@ -11,6 +12,8 @@ from qfluentwidgets import BodyLabel, DropDownPushButton, FluentIcon as FIF, Pri
 
 from app.common.design_tokens import DARK, EVERNIGHT_RED, LIGHT
 from app.common.mascot import Mascot, load_mascot, mascot_path
+from app.common.notice import NoticeEvent
+from app.common.run_result import LEVEL_BADGES, RUN_BADGES
 from app.components.image_crossfade import ImageCrossFade
 from module.localization import tr
 from module.overview.snapshot import PHASE_NAMES
@@ -44,8 +47,8 @@ SPRING_SPEED = math.sqrt(SPRING_STIFFNESS) * math.sqrt(1 - SPRING_DAMPING ** 2)
 STRETCH = math.exp(-math.pi * SPRING_DECAY / SPRING_SPEED)  # 第一次弹起的幅度，相对压到底
 LINK_ACTIONS = {"view_run", "view_reason", "report_issue"}
 SECONDARY_ACTIONS = {"choose_task", "toggle_pause", "restore_result"}
-ICONS = {"start_full": FIF.PLAY, "continue": FIF.PLAY, "retry_step": FIF.SYNC, "start_task": FIF.SYNC,
-         "configure": FIF.SETTING, "view_result": FIF.DOCUMENT}
+ICONS = {"start_full": FIF.PLAY, "continue": FIF.PLAY, "start_task": FIF.SYNC,
+         "retry_run": FIF.SYNC, "configure": FIF.SETTING, "view_result": FIF.DOCUMENT}
 
 
 def squash_amount(elapsed, start=0.0):
@@ -421,8 +424,11 @@ class LogoHint(QLabel):
         self._source = "logo"
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet('color: #ff91c1; font-family: "Sans Serif Collection", "Microsoft YaHei UI", '
-                           '"PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 18px; font-weight: 600;')
+        if sys.platform == "darwin":
+            hint_fonts = '"PingFang SC", ".AppleSystemUIFont"'
+        else:
+            hint_fonts = '"Sans Serif Collection", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+        self.setStyleSheet(f'color: #ff91c1; font-family: {hint_fonts}; font-size: 18px; font-weight: 600;')
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._progress = 0.0
         self._text_path = QPainterPath()
@@ -581,12 +587,14 @@ class GreetingCard(QWidget):
         self._syncThemeButton()
         if greeting is None:
             state, badge, title, description, pose, buttons, phase = (
-                "ready", tr("总览"), tr("暂时读不到运行状态"), tr("稍后会自动重试。"), "chibi_full", (), None)
+                None, tr("总览"), tr("暂时读不到运行状态"), tr("稍后会自动重试。"), "chibi_full", (), None)
+            tone, mark = LEVEL_BADGES[NoticeEvent.RETRYING.level]
         else:
             state, badge, title, description = greeting.state, greeting.badge, greeting.title, greeting.description
             pose, buttons, phase = greeting.mascot, greeting.buttons, greeting.phase
+            tone, mark = RUN_BADGES.get(greeting.run_status, (GREETING_TONES.get(state, "neutral"), None))
         surface = QColor(0, 0, 0, 72) if (isDarkTheme() or evernight) else QColor(255, 255, 255, 235)
-        self.pill.setPill(badge, GREETING_TONES.get(state, "neutral"), evernight=evernight, surface=surface)
+        self.pill.setPill(badge, tone, mark=mark, evernight=evernight, surface=surface)
         self.titleLabel.setFullText(title)
         self.descriptionLabel.setText(description)
         running = state == "running" and phase in PHASES

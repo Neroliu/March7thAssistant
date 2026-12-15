@@ -11,7 +11,7 @@ from module.accounts.switching import renew as renew_login
 from utils.registry.gameaccount import gamereg_uid
 from .login_switch import game_login_switch
 from .starrailcontroller import GameResolutionMismatch, StarRailController
-from .adb_check import wait_for_game as wait_for_adb_game
+from .adb_check import login_network_notice, wait_for_game as wait_for_adb_game
 
 from utils.date import Date
 from utils.console import pause_on_success
@@ -639,6 +639,8 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
                 raise probe_error
         if backend == "local":
             if (not ready or confirmed_screen in ("start_game", "click_enter")) and recover_login_network_error(confirmed_screen):
+                if login_network_inputs:
+                    report_login_retry()
                 return False
             if not ready or confirmed_screen in ("start_game", "click_enter"):
                 check_local_client_version()
@@ -672,7 +674,8 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
             ready_timeout = timeout if backend == "cloud" else remaining_startup_time()
             readiness_error = None
             recovery_attempted = False
-            ready = wait_until(task_screen_ready, ready_timeout)
+            with login_network_notice() as report_login_retry:
+                ready = wait_until(task_screen_ready, ready_timeout)
             pause_ctl.checkpoint()
             if not ready:
                 if login_network_recovery:
@@ -786,7 +789,7 @@ def play_finish_audio():
 
 
 def stop(detect_loop=False, *, success=True):
-    """执行完成后操作；success 控制非循环运行的退出码和成功等待提示。"""
+    """执行完成后操作。普通步骤失败时交回主流程，等连接清理完成后再记录结果并退出。"""
     pause_ctl.check_stop()
     renew_login(cfg)
     log.hr("停止运行", 0)
@@ -819,7 +822,8 @@ def stop(detect_loop=False, *, success=True):
         log.hr("完成", 2)
         if success and not child and action not in ["Shutdown", "Sleep", "Hibernate", "Restart", "Logoff", "TurnOffDisplay", "RunScript"]:
             pause_on_success()
-        sys.exit(0 if success else 1)
+        if success:
+            sys.exit(0)
 
 
 def after_finish_is_loop(*, preserve_game=False):

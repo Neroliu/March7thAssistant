@@ -215,9 +215,21 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onPause() {
+        controller.foregroundChanged(resumed = false)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 有的授权服务用悬浮窗弹授权窗口，界面不会暂停，只会失去焦点。
+        controller.foregroundChanged(resumed = hasFocus)
+    }
+
     override fun onResume() {
         super.onResume()
         usage.appOpened()
+        controller.foregroundChanged(resumed = true)
         controller.refreshPermission()
         controller.recover()
         refreshNotifications()
@@ -232,6 +244,7 @@ class MainActivity : ComponentActivity() {
         updateConfig = { controller.updateConfig(it) },
         selectPrivilege = { controller.selectPrivilege(it) },
         requestPermission = controller::requestPermission,
+        showManualGrant = controller::showManualGrant,
         openShizuku = {
             open(DeviceAccess.SHIZUKU_MANAGER_PACKAGES.firstNotNullOfOrNull {
                 packageManager.getLaunchIntentForPackage(it)
@@ -407,9 +420,9 @@ class MainActivity : ComponentActivity() {
     /** 一键上报最近一轮。任务进行中和演示模式下不上报。 */
     private fun uploadReport(withFrames: Boolean, note: String) {
         val record = controller.lastRun.value ?: return
-        if (demoMode || controller.state.value.busy) return
+        if (demoMode || controller.state.value.busy || record.feedbackFiles != FeedbackFiles.READY) return
         reporter.send(record.id, record.task, withFrames, note, usage::identity) { directory, runId ->
-            controller.prepareReport(directory, runId, withFrames, note)
+            controller.prepareReport(directory, runId, record.id, withFrames, note)
         }
     }
 

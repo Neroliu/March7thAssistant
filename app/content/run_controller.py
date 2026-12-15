@@ -18,6 +18,7 @@ import uuid
 
 from PySide6.QtCore import QObject, Qt, QProcess, QProcessEnvironment, Signal, QTimer, QDateTime, QMetaObject, Slot
 
+from app.common.notice import NoticeEvent, NoticeLevel
 from app.common.schedule import (task_trigger_mode, scheduled_task_slot, scheduled_task_payload, find_scheduled_task,
                                  scheduled_task_chain, split_task_arguments, milliseconds_to_next_minute,
                                  task_launch_block_reason)
@@ -59,6 +60,7 @@ class RunController(QObject):
     taskSequenceFinished = Signal(int)  # 整条任务链结束，只有全部成功才为 0
     pauseStateChanged = Signal()
     taskStarted = Signal()
+    launchNotice = Signal(object, str)  # 启动前被拦下或进程未能启动，供界面单独提示
     # 信号：请求停止任务（用于从全局热键线程安全调用）
     stopTaskRequested = Signal()
     # 信号：请求切换任务暂停/继续（用于从全局热键线程安全调用）
@@ -632,6 +634,8 @@ class RunController(QObject):
 
     def runScheduledTask(self, task, tasks=None, manual=False) -> bool:
         if getattr(self, "_desktop_twin_hosting", False):
+            if manual:
+                self.launchNotice.emit(NoticeLevel.WARNING, tr("主界面暂停期间无法启动任务，请在分身内的小助手中运行"))
             return False
         task_dict = self._buildScheduledTaskPayload(task)
         chain = self._buildScheduledTaskChain(task, tasks)
@@ -640,6 +644,9 @@ class RunController(QObject):
         while reason := self._launch_problem(task_dict):
             self._reportBlockedTaskLaunch(reason)
             blocked.append(reason)
+            # 手动运行即使跳到了下一项，也要让用户知道所选的计划没有执行。
+            if manual and len(blocked) == 1:
+                self.launchNotice.emit(NoticeLevel.WARNING, reason)
             if not chain or self.isTaskRunning() or not self._continue_chain_on_failure():
                 return False
             task, task_dict = chain.pop(0)
@@ -876,6 +883,7 @@ class RunController(QObject):
             return
         if reason := self._launch_problem(command_or_task):
             self._reportBlockedTaskLaunch(reason)
+            self.launchNotice.emit(NoticeLevel.WARNING, reason)
             return
         self._account_arg = self._account_for(command_or_task)
         self._startup_trigger = isinstance(command_or_task, dict) and command_or_task.get("trigger") == "startup"
@@ -913,7 +921,7 @@ class RunController(QObject):
             timeout = int(task.get('timeout', 0) or 0)
             if program.lower() == 'self':
                 if task.get('page_task') and args == 'routine':
-                    self._startTask(args, timeout, page_task=task['page_task'])
+                    self._startTask(args, timeout, page_task=task['page_task'], retry_step=task.get('retry_step'))
                 elif task.get('retry_step') and args == 'routine':
                     self._startTask(args, timeout, retry_step=task['retry_step'])
                 else:
@@ -972,6 +980,7 @@ class RunController(QObject):
             executable_path = os.path.abspath(program)
             if not os.path.exists(executable_path):
                 self.appendLog("错误: 未找到可执行文件 {}".format(executable_path) + "\n")
+                self._notifyLaunchFailed()
                 self._onProcessFinished(-1, QProcess.CrashExit, proc)
                 return
             # 将工作目录设置为程序所在目录，确保相对路径正常工作
@@ -1011,9 +1020,16 @@ class RunController(QObject):
         self._gui_record = runs.RunSession(record)
         self._gui_record.update_record()
 
-    def _finish_gui_record(self, code, stopped):
+    def _finish_gui_record(self, code, stopped, *, timed_out=False, crashed=False):
         session = getattr(self, "_gui_record", None)
         if session:
+            if timed_out:
+                session.record["stop_reason"] = "timeout"
+                session.note(status=runs.STATUS_FAILED)
+            elif stopped:
+                session.note(status=runs.STATUS_STOPPED)
+            elif crashed:
+                session.note(status=runs.STATUS_FAILED)
             session.finish(runs.EXIT_STOPPED if stopped else code)
             self._gui_record = None
 
@@ -1133,6 +1149,7 @@ class RunController(QObject):
                 self.appendLog("错误: 未找到可执行文件 March7th Assistant.exe" + "\n")
                 self.appendLog("请将`小助手文件夹`加入杀毒软件排除项/白名单/信任区，然后重新解压覆盖一次" + "\n")
                 self.appendLog("具体操作方法可以参考“常见问题”（FAQ）" + "\n")
+                self._notifyLaunchFailed()
                 self._onProcessFinished(-1, QProcess.CrashExit, proc)
                 return
             # 将工作目录设置为可执行文件所在目录
@@ -1375,20 +1392,18 @@ class RunController(QObject):
 
     def _onTimeout(self, proc):
         """处理任务超时：如果 proc 仍是当前进程则标记并停止任务"""
-        try:
-            if proc is not self.process:
-                return
-            # 标记为异常停止（超时）
-            try:
-                self._stopped_abnormally = True
-            except Exception:
-                pass
-            try:
-                self.appendLog("任务超时，正在停止...\n")
-            except Exception:
-                pass
-        except Exception:
-            pass
+        if (proc is not self.process or getattr(proc, "_task_finalized", False) is True
+                or self._user_initiated_stop or getattr(self, "_cooperative_stop_process", None) is proc
+                or proc.state() == QProcess.NotRunning):
+            return
+        proc._task_timed_out = True
+        self._stopped_abnormally = True
+        # Windows 未提权且无需转交时没有编号回显，只关联本次启动的控制文件和进程。
+        if getattr(proc, "_awaiting_run_id", False) and not getattr(proc, "_scheduled_run_id", None):
+            record = self._record
+            if record.get("pid") == proc.processId() and record.get("control_file") == self._pauseControlPath():
+                proc._scheduled_run_id = record.get("run_id")
+        self.appendLog("任务超时，正在停止...\n")
         # 使用 stopTask 统一停止（非用户触发，stopTask 会清理定时器）
         self.stopTask(user_initiated=False)
 
@@ -1659,6 +1674,9 @@ class RunController(QObject):
             user_stop = False
         run_block = None
         run_id = getattr(process, '_scheduled_run_id', None)
+        timed_out = getattr(process, "_task_timed_out", False) is True
+        if timed_out and runs.is_valid_run_id(run_id):
+            runs.record_stop_reason(run_id, "timeout")
         if run_id and exit_status == QProcess.NormalExit and exit_code != 0:
             record = load_run(run_id)
             if (record and record.get('status') == STATUS_BLOCKED and
@@ -1669,6 +1687,8 @@ class RunController(QObject):
             if run_block['reason'] == 'invalid_game_connection' or not message:
                 message = f"{tr('未执行')}：{message}" if message else tr('未执行')
             self._reportBlockedTaskLaunch(message)
+        elif timed_out:
+            self.appendLog(f"任务超时，退出码: {exit_code}\n")
         elif exit_status == QProcess.NormalExit and exit_code == 0:
             self.appendLog(f"任务完成，退出码: {exit_code}\n")
         else:
@@ -1687,7 +1707,7 @@ class RunController(QObject):
                     pass
                 self.appendLog(f"任务异常结束，退出码: {exit_code}\n")
 
-        self._finish_gui_record(exit_code, user_stop)
+        self._finish_gui_record(exit_code, user_stop, timed_out=timed_out, crashed=exit_status == QProcess.CrashExit)
         sequence = getattr(self, '_task_sequence', None)
         if sequence is None or sequence.finished:
             sequence = self._task_sequence = _TaskSequence()
@@ -1730,7 +1750,8 @@ class RunController(QObject):
             except Exception:
                 pass
 
-        self._updateFinishedStatus(exit_code, blocked=run_block is not None)
+        self._updateFinishedStatus(-1 if timed_out or exit_status == QProcess.CrashExit else exit_code,
+                                   blocked=run_block is not None)
         self._hideLogOverlay()
         self.taskFinished.emit(exit_code)
 
@@ -1979,6 +2000,10 @@ class RunController(QObject):
             # 交回定时时跳过当前分钟，避免和分身实例重复触发同一时间槽。
             self._last_schedule_minute = QDateTime.currentDateTime().toSecsSinceEpoch() // 60
 
+    def _notifyLaunchFailed(self):
+        text = tr("计划未能启动，请查看运行日志") if self._pending_task_meta else tr("请检查日志后重试")
+        self.launchNotice.emit(NoticeEvent.FAILED.level, text)
+
     def _onProcessError(self, error, process=None):
         """进程错误"""
         if process is not None and process is not self.process:
@@ -2008,6 +2033,7 @@ class RunController(QObject):
             self.appendLog(f"\n可尝试将 「设置 → 高级 → OCR 加速模式」 修改为 CPU 后重新运行\n")
         elif error == QProcess.FailedToStart:
             self.appendLog(f"\n请查看 “帮助-常见问题” 中关于杀毒软件的处理方式，必要时将小助手文件夹加入排除项/白名单\n")
+            self._notifyLaunchFailed()
             self._onProcessFinished(-1, QProcess.CrashExit, process)
             return
         self._updateFinishedStatus(-1)
@@ -2116,6 +2142,7 @@ class RunController(QObject):
     def start_all(self):
         model = getattr(self.parent(), "accountModel", None)
         if not model or not model.active() or not any(a.rotate for a in model.accounts()):
+            self.launchNotice.emit(NoticeLevel.WARNING, tr("当前没有可轮流运行的账号"))
             return False
         return self.parent()._onStartTask({"program": "self", "args": "main", "account": "all"})
 
@@ -2309,7 +2336,11 @@ class RunController(QObject):
             can_skip_finish = False
         return RunView(state, title, account, rows, index, self.elapsed(), run_steps(details, task, "running", self._preview),
                        pause and not hosted, not hosted and (pause or not self._remote), bool(not hosted and record.get("control_file") and index and index < len(rows) and rows[index-1].status == "running"),
-                       finish, self._finish_skipped, can_skip_finish)
+                       finish, self._finish_skipped, can_skip_finish,
+                       login_network_retrying=state == "running" and details.get("status") == "running"
+                       and details.get("login_network_retrying") is True,
+                       stopping_after_timeout=state == "stopping" and not self._remote
+                       and getattr(self.process, "_task_timed_out", False) is True)
 
     def sync_records(self):
         """由记录目录监听及活动运行计时器调用。纯界面刷新不读取运行记录。"""

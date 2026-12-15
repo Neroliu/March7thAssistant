@@ -227,9 +227,9 @@ class CloudBrowserBridge:
             driver_path = detect_system_driver_path(str(cfg.get("driver_path") or ""))
             browser_path = detect_system_browser_path(str(cfg.get("browser_path") or ""))
             service = (
-                ChromeService(executable_path=driver_path, log_path=os.devnull)
+                ChromeService(executable_path=driver_path, log_output=os.devnull)
                 if driver_path
-                else ChromeService(log_path=os.devnull)
+                else ChromeService(log_output=os.devnull)
             )
             options = ChromeOptions()
 

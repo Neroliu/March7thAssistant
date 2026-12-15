@@ -149,10 +149,90 @@ class TestSettingsAndHooks(unittest.TestCase):
                 fake_ctrl._clean_at_exit()
                 fake_ctrl._release_attached_driver.assert_called_once()
 
-                # Fail fast if CDP endpoint is unreachable on connect
+                # Fail fast if CDP endpoint is unreachable on connect (called with upstream keyword arg `headless=`)
                 with mock.patch("plugins.headless_server.hooks.probe_cdp_endpoint", return_value=False):
                     with self.assertRaises(CloudBrowserUnavailableError):
-                        fake_ctrl._connect_or_create_browser(headless_flag=True)
+                        fake_ctrl._connect_or_create_browser(headless=True)
+            finally:
+                uninstall_cloud_hooks()
+
+    def test_start_game_process_cdp_attach_keyword_args_and_error_propagation(self):
+        """Regression test for Docker failure: start_game_process(headless=...) -> hooked_connect(headless=...)
+        and _get_browser_arguments(headless=...) must accept upstream keyword arg `headless`,
+        attach via debugger_address without launching a second browser, and preserve root-cause errors."""
+        from types import SimpleNamespace
+        from module.game.cloud import CloudGameController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install_cloud_hooks(
+                cdp_url="http://127.0.0.1:9222",
+                profile_root=tmp,
+                account_tag="acc1",
+                driver_path="/usr/bin/chromedriver",
+            )
+            try:
+                fake_cfg = SimpleNamespace(
+                    browser_headless_enable=True,
+                    browser_type="chromium",
+                    browser_scale_factor=1.0,
+                    browser_persistent_enable=True,
+                    cloud_game_fullscreen_enable=False,
+                    browser_launch_argument=[],
+                    auto_battle_detect_enable=False,
+                )
+                ctrl = object.__new__(CloudGameController)
+                ctrl.driver = None
+                ctrl.cfg = fake_cfg
+                ctrl.logger = mock.MagicMock()
+                ctrl._headless_override = None
+                ctrl._preserve_browser_on_exit = True
+                ctrl._exit_cleanup_registered = True
+                ctrl.last_start_error = ""
+                ctrl.user_profile_path = tmp
+                ctrl._wait_game_page_loaded = mock.MagicMock()
+                ctrl._confirm_viewport_resolution = mock.MagicMock()
+                ctrl._load_initial_local_storage = mock.MagicMock(return_value=False)
+                ctrl._refresh_page = mock.MagicMock()
+
+                # 1. _get_browser_arguments(headless=True) must accept keyword arg `headless`
+                args = ctrl._get_browser_arguments(headless=True)
+                self.assertIn("--headless=new", args)
+                if sys.platform != "win32":
+                    self.assertIn("--no-sandbox", args)
+
+                # 2. start_game_process(headless=True) must succeed via hooked_connect(headless=True)
+                fake_driver = mock.MagicMock()
+                fake_driver.window_handles = ["h1"]
+                fake_driver.current_url = "https://sr.mihoyo.com/cloud/#/home"
+                fake_driver.service.process.pid = 43210
+                fake_driver.execute_script.return_value = True
+                fake_driver.execute_cdp_cmd.return_value = {"result": {"value": False}}
+                captured: dict = {}
+
+                def fake_chrome(*, service, options):
+                    captured["service"] = service
+                    captured["options"] = options
+                    return fake_driver
+
+                with (
+                    mock.patch("plugins.headless_server.hooks.probe_cdp_endpoint", return_value=True),
+                    mock.patch("plugins.headless_server.hooks.detect_system_driver_path", return_value="/usr/bin/chromedriver"),
+                    mock.patch("selenium.webdriver.Chrome", side_effect=fake_chrome),
+                ):
+                    ok = ctrl.start_game_process(headless=True)
+                    self.assertTrue(ok)
+                    self.assertEqual(ctrl.last_start_error, "")
+                    self.assertEqual(captured["options"].debugger_address, "127.0.0.1:9222")
+                    self.assertFalse(getattr(captured["options"], "binary_location", ""))
+                    self.assertEqual(captured["options"].arguments, [])
+                    self.assertTrue(ctrl._attached_external_cdp)
+
+                # 3. When CDP probe fails, start_game_process returns False AND preserves last_start_error
+                with mock.patch("plugins.headless_server.hooks.probe_cdp_endpoint", return_value=False):
+                    ok_fail = ctrl.start_game_process(headless=True)
+                    self.assertFalse(ok_fail)
+                    self.assertIn("CloudBrowserUnavailableError", ctrl.last_start_error)
+                    self.assertIn("127.0.0.1:9222", ctrl.last_start_error)
             finally:
                 uninstall_cloud_hooks()
 

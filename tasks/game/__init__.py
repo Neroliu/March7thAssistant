@@ -579,7 +579,8 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
             started = cloud_game.start_game_process(headless=headless)
         pause_ctl.checkpoint()
         if not started:
-            raise ConnectionError("启动或连接浏览器失败")
+            detail = getattr(cloud_game, "last_start_error", "")
+            raise ConnectionError(f"启动或连接浏览器失败：{detail}" if detail else "启动或连接浏览器失败")
         entry = cloud_startup_entry()
         if entry != "running":
             if entry == "resume_queue":

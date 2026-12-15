@@ -448,6 +448,18 @@ class HeadlessRuntime:
         if d_path:
             env["MARCH7TH_DRIVER_PATH"] = d_path
             env["M7A_DRIVER_PATH"] = d_path
+        if any(env.get(k) for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")):
+            existing_no_proxy = [
+                part.strip()
+                for part in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",")
+                if part.strip()
+            ]
+            for loopback in ("127.0.0.1", "localhost", "::1"):
+                if loopback not in existing_no_proxy:
+                    existing_no_proxy.append(loopback)
+            joined_no_proxy = ",".join(existing_no_proxy)
+            env["NO_PROXY"] = joined_no_proxy
+            env["no_proxy"] = joined_no_proxy
         return env
 
     def _run_worker_sequence(

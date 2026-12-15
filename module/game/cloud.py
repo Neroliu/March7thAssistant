@@ -192,6 +192,7 @@ class CloudGameController(GameControllerBase):
         self._preserve_browser_on_exit = True
         self._queue_deadline = None
         self._entry_request = None
+        self.last_start_error = ""
 
         self._last_interruption_check_time = 0.0
 
@@ -847,6 +848,7 @@ class CloudGameController(GameControllerBase):
     def reset_queue_wait(self) -> None:
         self._queue_deadline = None
         self._entry_request = None
+        self.last_start_error = ""
         self._paid_time = 0
 
     def _wait_in_queue(self, timeout=600, *, resume_queue=False, waiting_state=None) -> bool:
@@ -1406,6 +1408,7 @@ class CloudGameController(GameControllerBase):
         """启动浏览器进程"""
         pause_ctl.checkpoint()
         self._preserve_browser_on_exit = preserve_existing
+        self.last_start_error = ""
         try:
             self._headless_override = headless
             if headless is None:
@@ -1420,10 +1423,11 @@ class CloudGameController(GameControllerBase):
             self._preserve_browser_on_exit = preserve_existing and attached
             return True
         except Exception as e:
+            self.last_start_error = f"{type(e).__name__}: {e}"
             if preserve_existing:
                 self._release_attached_driver()
                 raise
-            self.log_error(f"启动或连接浏览器失败 {e}")
+            self.log_error(f"启动或连接浏览器失败: {self.last_start_error}")
             return False
 
     def connect_to_running_game(self) -> bool:

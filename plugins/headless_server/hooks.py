@@ -244,19 +244,19 @@ def install_cloud_hooks(
             self.user_profile_path = str(prof_dir)
         return res_browser, res_driver
 
-    def hooked_get_args(self, headless_flag: bool) -> list[str]:
-        args = list(orig_get_args(self, headless_flag))
+    def hooked_get_args(self, headless: bool = False) -> list[str]:
+        args = list(orig_get_args(self, headless))
         if sys.platform != "win32":
             for extra in ("--no-sandbox", "--disable-dev-shm-usage", "--disable-setuid-sandbox"):
                 if extra not in args:
                     args.append(extra)
         return args
 
-    def hooked_connect(self, headless_flag=False, *, connect_only=False, preserve_existing=False) -> bool:
+    def hooked_connect(self, headless=False, *, connect_only=False, preserve_existing=False) -> bool:
         cfg_map = _HOOK_LOCK_STATE["config"]
         dbg_addr = cfg_map.get("debugger_address", "")
         if not dbg_addr:
-            attached = orig_connect(self, headless_flag, connect_only=connect_only, preserve_existing=preserve_existing)
+            attached = orig_connect(self, headless, connect_only=connect_only, preserve_existing=preserve_existing)
             if self.driver is not None:
                 wrap_driver_with_io_lock(self.driver)
             return attached
@@ -276,8 +276,10 @@ def install_cloud_hooks(
         _, driver_path = self._prepare_browser_and_driver("chromium", False)
         options = ChromeOptions()
         options.debugger_address = dbg_addr
-        service = ChromeService(executable_path=driver_path, log_path=os.devnull) if driver_path else ChromeService(
-            log_path=os.devnull
+        service = (
+            ChromeService(executable_path=driver_path, log_output=os.devnull)
+            if driver_path
+            else ChromeService(log_output=os.devnull)
         )
 
         self.driver_path = driver_path
@@ -289,9 +291,20 @@ def install_cloud_hooks(
             atexit.register(self._clean_at_exit)
             self._exit_cleanup_registered = True
 
-        self.log_info(f"正在通过共享 CDP 连接外部浏览器: {dbg_addr}")
+        self.log_info(f"正在通过共享 CDP 连接外部浏览器: {dbg_addr} (driver={driver_path or 'auto'})")
         pause_ctl.checkpoint()
-        self.driver = webdriver.Chrome(service=service, options=options)
+        try:
+            self.driver = webdriver.Chrome(service=service, options=options)
+        except Exception as exc:
+            proc = getattr(service, "process", None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            raise CloudBrowserUnavailableError(
+                f"共享 CDP ({dbg_addr}, driver={driver_path or 'auto'}) 连接失败: {type(exc).__name__}: {exc}"
+            ) from exc
         wrap_driver_with_io_lock(self.driver)
         try:
             self._driver_pid = self.driver.service.process.pid
@@ -304,6 +317,9 @@ def install_cloud_hooks(
         # Reuse an existing cloud-game tab if present; otherwise navigate active tab to target_url
         try:
             handles = list(self.driver.window_handles or [])
+            if not handles:
+                self.driver.switch_to.new_window("tab")
+                handles = list(self.driver.window_handles or [])
             matched_handle = None
             for h in handles:
                 self.driver.switch_to.window(h)

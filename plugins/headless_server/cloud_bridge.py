@@ -139,6 +139,7 @@ class CloudBrowserBridge:
         self._lock = threading.RLock()
         self._driver: Any = None
         self._owns_browser: bool = False
+        self._connected_cdp_url: str = ""
         self._account_tag: str = "default"
         self._last_error: str = ""
         self._last_state: str = "stopped"
@@ -151,11 +152,34 @@ class CloudBrowserBridge:
         return dict(self.settings_store.get().get("cloud") or {})
 
     def _cdp_url(self) -> str:
+        """Return the task/primary shared browser CDP URL (e.g. :9222)."""
         cfg = self._cloud_cfg()
         return str(cfg.get("cdp_url") or "").strip()
 
+    def _login_cdp_url(self) -> str:
+        """Return the dedicated login shared browser CDP URL (e.g. :9223), or ''."""
+        cfg = self._cloud_cfg()
+        return str(cfg.get("login_cdp_url") or "").strip()
+
+    def has_dedicated_login_cdp(self) -> bool:
+        """True when a separate login Chromium CDP endpoint is configured (distinct from task CDP)."""
+        login_cdp = self._login_cdp_url()
+        task_cdp = self._cdp_url()
+        return bool(login_cdp and login_cdp != task_cdp)
+
+    def resolve_cdp_url(self, *, purpose: str = "login") -> str:
+        """Resolve effective CDP URL for CloudBrowserBridge operations.
+
+        Login operations prefer `login_cdp_url` (:9223) and fall back to `cdp_url` (:9222).
+        Explicit `purpose="task"` targets `cdp_url` (:9222).
+        """
+        norm = (purpose or "login").strip().lower()
+        if norm == "task":
+            return self._cdp_url()
+        return self._login_cdp_url() or self._cdp_url()
+
     def is_cdp_mode(self) -> bool:
-        return bool(self._cdp_url())
+        return bool(self._cdp_url() or self._login_cdp_url())
 
     def is_connected(self) -> bool:
         with self._lock:
@@ -171,15 +195,24 @@ class CloudBrowserBridge:
     def _probe_cdp_endpoint(self, cdp_url: str) -> bool:
         return probe_cdp_endpoint(cdp_url, timeout=2.0)
 
-    def start(self, *, account_tag: str | None = None, navigate: bool = True) -> dict[str, Any]:
-        """Connect to shared CDP browser or launch a standalone headless Chromium."""
+    def start(
+        self,
+        *,
+        account_tag: str | None = None,
+        navigate: bool = True,
+        purpose: str = "login",
+    ) -> dict[str, Any]:
+        """Connect to shared CDP browser (preferring login_cdp_url for login) or launch standalone Chromium."""
         with self._lock:
             cfg = self._cloud_cfg()
             tag = sanitize_account_tag(account_tag or cfg.get("account_tag") or "default")
-            cdp_url = self._cdp_url()
+            cdp_url = self.resolve_cdp_url(purpose=purpose)
             target_url = (cfg.get("url") or "https://sr.mihoyo.com/cloud").strip()
 
-            if self.is_connected() and (cdp_url or self._account_tag == tag):
+            if self.is_connected() and (
+                (cdp_url and self._connected_cdp_url == cdp_url)
+                or (not cdp_url and not self._connected_cdp_url and self._account_tag == tag)
+            ):
                 if navigate:
                     self._ensure_cloud_tab_locked(target_url)
                 return self.get_status(live=True)
@@ -249,6 +282,7 @@ class CloudBrowserBridge:
                 raise CloudBrowserUnavailableError(self._last_error) from exc
 
             self._account_tag = tag
+            self._connected_cdp_url = cdp_url
             self._last_error = ""
             try:
                 self._driver.execute_cdp_cmd(
@@ -320,6 +354,7 @@ class CloudBrowserBridge:
         drv, self._driver = self._driver, None
         owns = self._owns_browser
         self._owns_browser = False
+        self._connected_cdp_url = ""
         if drv is None:
             return
         if close_browser and owns:
@@ -341,12 +376,25 @@ class CloudBrowserBridge:
                     pass
 
     def detach_for_worker(self) -> None:
-        """Release chromedriver handle before launching an isolated task worker subprocess."""
+        """Release chromedriver handle before launching an isolated task worker subprocess.
+
+        When a dedicated login CDP browser (:9223) is active and CloudBrowserBridge is attached
+        to it (not the task CDP :9222), keep the login bridge intact so concurrent login works.
+        """
         with self._lock:
             if self._driver is None:
                 return
+            if not self._owns_browser and self.has_dedicated_login_cdp():
+                task_cdp = self._cdp_url()
+                if self._connected_cdp_url and self._connected_cdp_url != task_cdp:
+                    logger.info(
+                        "Keeping dedicated login CDP bridge (%s) alive while task worker uses %s",
+                        self._connected_cdp_url,
+                        task_cdp or "standalone",
+                    )
+                    return
             # In standalone mode, close the browser so the worker can lock the same profile cleanly.
-            # In shared CDP mode, only detach chromedriver while keeping BrowserHub's Chromium alive.
+            # In shared single-CDP mode, only detach chromedriver while keeping BrowserHub's Chromium alive.
             self._release_driver_locked(close_browser=self._owns_browser)
 
     def stop(self, *, navigate_blank: bool = True) -> dict[str, Any]:
@@ -371,7 +419,9 @@ class CloudBrowserBridge:
 
     def get_status(self, *, live: bool = True) -> dict[str, Any]:
         with self._lock:
-            cdp_url = self._cdp_url()
+            task_cdp_url = self._cdp_url()
+            login_cdp_url = self._login_cdp_url()
+            cdp_url = self._connected_cdp_url or login_cdp_url or task_cdp_url
             connected = self.is_connected()
             state = self._last_state if not connected else "unknown"
             logged_in = self._last_logged_in if not connected else False
@@ -407,6 +457,9 @@ class CloudBrowserBridge:
                 "connected": connected,
                 "cdp_mode": bool(cdp_url),
                 "cdp_url": cdp_url,
+                "task_cdp_url": task_cdp_url,
+                "login_cdp_url": login_cdp_url,
+                "dual_browser": self.has_dedicated_login_cdp(),
                 "cdp_reachable": self._probe_cdp_endpoint(cdp_url) if cdp_url else False,
                 "account_tag": self._account_tag,
                 "url": url,

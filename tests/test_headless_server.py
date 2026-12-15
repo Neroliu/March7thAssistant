@@ -367,6 +367,140 @@ class TestHeadlessApiService(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertFalse(resp.json()["success"])
 
+    def test_login_cdp_url_env_overlay_memory_only_and_explicit_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "headless_server.json"
+            # CGM_LOGIN_BROWSER_CDP_URL fallback when M7A_LOGIN_CDP_URL is unset
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "M7A_CDP_URL": "http://127.0.0.1:9222",
+                    "CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223",
+                },
+                clear=False,
+            ):
+                os.environ.pop("M7A_LOGIN_CDP_URL", None)
+                store = PluginSettingsStore(cfg_path)
+                self.assertEqual(store.get()["cloud"]["cdp_url"], "http://127.0.0.1:9222")
+                self.assertEqual(store.get()["cloud"]["login_cdp_url"], "http://127.0.0.1:9223")
+
+                # Saving another setting must NEVER persist login_cdp_url to disk
+                store.update({"cloud": {"account_tag": "login-acc", "login_cdp_url": "http://127.0.0.1:9999"}})
+                on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["cloud"]["login_cdp_url"], "")
+                self.assertEqual(on_disk["cloud"]["cdp_url"], "")
+                self.assertEqual(on_disk["cloud"]["account_tag"], "login-acc")
+
+            # M7A_LOGIN_CDP_URL takes precedence over CGM_LOGIN_BROWSER_CDP_URL
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "M7A_LOGIN_CDP_URL": "http://127.0.0.1:9333",
+                    "CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223",
+                },
+                clear=False,
+            ):
+                store2 = PluginSettingsStore(cfg_path)
+                self.assertEqual(store2.get()["cloud"]["login_cdp_url"], "http://127.0.0.1:9333")
+
+            # Explicit empty M7A_LOGIN_CDP_URL="" disables login_cdp_url even if disk has a stale value
+            stale = json.loads(cfg_path.read_text(encoding="utf-8"))
+            stale["cloud"]["login_cdp_url"] = "http://127.0.0.1:9223"
+            cfg_path.write_text(json.dumps(stale), encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"M7A_LOGIN_CDP_URL": "", "CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223"},
+                clear=False,
+            ):
+                store3 = PluginSettingsStore(cfg_path)
+                self.assertEqual(store3.get()["cloud"]["login_cdp_url"], "")
+
+    def test_dual_browser_login_bridge_vs_task_worker_and_stop_purpose(self):
+        auth = "Bearer test-token-123"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "M7A_CDP_URL": "http://127.0.0.1:9222",
+                "M7A_LOGIN_CDP_URL": "http://127.0.0.1:9223",
+            },
+            clear=False,
+        ):
+            # CloudBrowserBridge resolves :9223 for login and :9222 for task
+            self.assertTrue(self.runtime.cloud.has_dedicated_login_cdp())
+            self.assertEqual(self.runtime.cloud.resolve_cdp_url(purpose="login"), "http://127.0.0.1:9223")
+            self.assertEqual(self.runtime.cloud.resolve_cdp_url(purpose="task"), "http://127.0.0.1:9222")
+
+            # Task worker env must target :9222 and clear login CDP env vars
+            worker_env = self.runtime._build_worker_env(
+                account_tag="acc1",
+                control_file=self.runtime.logs_dir / ".ctrl.json",
+            )
+            self.assertEqual(worker_env["M7A_CDP_URL"], "http://127.0.0.1:9222")
+            self.assertEqual(worker_env["CGM_BROWSER_CDP_URL"], "http://127.0.0.1:9222")
+            self.assertEqual(worker_env["M7A_LOGIN_CDP_URL"], "")
+            self.assertEqual(worker_env["CGM_LOGIN_BROWSER_CDP_URL"], "")
+
+            # Simulate an active task worker running on :9222 AND a connected login bridge on :9223
+            fake_login_drv = mock.MagicMock()
+            fake_login_drv.current_url = "https://sr.mihoyo.com/cloud"
+            fake_login_drv.service.process.poll.return_value = None
+            self.runtime.cloud._driver = fake_login_drv
+            self.runtime.cloud._owns_browser = False
+            self.runtime.cloud._connected_cdp_url = "http://127.0.0.1:9223"
+            self.runtime._task_state["running"] = True
+
+            # Launching a task worker on :9222 must NOT detach the dedicated login bridge on :9223
+            self.runtime.cloud.detach_for_worker()
+            self.assertIs(self.runtime.cloud._driver, fake_login_drv)
+
+            # POST /api/cloudgame/start with purpose="login" is allowed while task is running,
+            # whereas purpose="task" is rejected with 409
+            with mock.patch.object(self.runtime.cloud, "start", return_value={"connected": True, "cdp_url": "http://127.0.0.1:9223"}) as start_mock:
+                st_ok, body_ok = self.service.handle_json(
+                    "POST", "/api/cloudgame/start", body={"purpose": "login", "account_tag": "u2"}, auth_header=auth
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(body_ok["success"])
+                start_mock.assert_called_once_with(account_tag="u2", purpose="login")
+
+            st_busy, _ = self.service.handle_json(
+                "POST", "/api/cloudgame/start", body={"purpose": "task"}, auth_header=auth
+            )
+            self.assertEqual(st_busy, 409)
+
+            # POST /api/cloudgame/stop {"purpose": "login"} parks :9223 on about:blank & releases chromedriver,
+            # while NEVER calling stop_tasks() or stopping the running task worker on :9222
+            with mock.patch.object(self.runtime, "stop_tasks") as stop_tasks_mock:
+                st_stop, body_stop = self.service.handle_json(
+                    "POST", "/api/cloudgame/stop", body={"purpose": "login"}, auth_header=auth
+                )
+                self.assertEqual(st_stop, 200)
+                self.assertTrue(body_stop["success"])
+                self.assertEqual(body_stop["data"]["purpose"], "login")
+                stop_tasks_mock.assert_not_called()
+                self.assertTrue(self.runtime.is_task_running())
+                fake_login_drv.execute_cdp_cmd.assert_any_call("Emulation.clearDeviceMetricsOverride", {})
+                fake_login_drv.get.assert_called_once_with("about:blank")
+                fake_login_drv.quit.assert_not_called()
+                fake_login_drv.service.process.terminate.assert_called_once()
+                self.assertIsNone(self.runtime.cloud._driver)
+
+            # Invalid purpose returns 400
+            st_bad, _ = self.service.handle_json(
+                "POST", "/api/cloudgame/stop", body={"purpose": "invalid"}, auth_header=auth
+            )
+            self.assertEqual(st_bad, 400)
+            self.runtime._task_state["running"] = False
+
+        # Fallback to single CDP (:9222) when login_cdp_url is empty
+        with mock.patch.dict(
+            os.environ,
+            {"M7A_CDP_URL": "http://127.0.0.1:9222", "M7A_LOGIN_CDP_URL": ""},
+            clear=False,
+        ):
+            self.assertFalse(self.runtime.cloud.has_dedicated_login_cdp())
+            self.assertEqual(self.runtime.cloud.resolve_cdp_url(purpose="login"), "http://127.0.0.1:9222")
+
     def test_scheduler_tick(self):
         from datetime import datetime
 

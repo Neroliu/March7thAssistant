@@ -289,10 +289,15 @@ class HeadlessApiService:
                 live = q.get("inspect", "true").lower() in ("1", "true", "yes")
                 return 200, envelope(True, "ok", self.runtime.get_cloud_status(live=live))
             if m == "POST" and p == "/api/cloudgame/start":
-                st = self.runtime.ensure_browser_started(account_tag=payload.get("account_tag"))
+                purpose = str(payload.get("purpose") or "login").strip().lower()
+                st = self.runtime.ensure_browser_started(
+                    account_tag=payload.get("account_tag"),
+                    purpose=purpose,
+                )
                 return 200, envelope(True, "browser started", st)
             if m == "POST" and p == "/api/cloudgame/stop":
-                st = self.runtime.stop_browser()
+                purpose = str(payload.get("purpose") or "all").strip().lower()
+                st = self.runtime.stop_browser(purpose=purpose)
                 return 200, envelope(True, "browser stopped", st)
             if m == "POST" and p == "/api/cloudgame/enter":
                 timeout = float(payload.get("timeout", 120))
@@ -398,13 +403,15 @@ class HeadlessApiService:
             return 500, envelope(False, str(err))
 
     def get_screenshot_bytes(
-        self, *, fmt: str = "jpeg", quality: int = 75, width: int | None = None
+        self, *, fmt: str = "jpeg", quality: int = 75, width: int | None = None, purpose: str = ""
     ) -> tuple[int, bytes, str]:
-        if self.runtime.is_task_running():
+        norm_purpose = (purpose or "").strip().lower()
+        if self.runtime.is_task_running() and norm_purpose != "login":
             worker_jpg = self.runtime.get_worker_preview_bytes()
             if worker_jpg:
                 return 200, worker_jpg, "image/jpeg"
-            return 404, json.dumps(envelope(False, "Worker preview unavailable")).encode("utf-8"), "application/json"
+            if norm_purpose == "task" or not (self.runtime.cloud.has_dedicated_login_cdp() and self.runtime.cloud.is_connected()):
+                return 404, json.dumps(envelope(False, "Worker preview unavailable")).encode("utf-8"), "application/json"
         if not self.runtime.cloud.is_connected():
             return 404, json.dumps(envelope(False, "Browser not running")).encode("utf-8"), "application/json"
         if fmt.lower() == "png":
@@ -461,8 +468,9 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             return JSONResponse(envelope(False, "Invalid quality parameter"), status_code=400)
         width_raw = request.query_params.get("width")
         width = int(width_raw) if (width_raw and width_raw.isdigit()) else None
+        purpose = request.query_params.get("purpose", "")
         status, data, media = await asyncio.to_thread(
-            service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width
+            service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width, purpose=purpose
         )
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
@@ -633,6 +641,7 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                     fmt=query.get("format", "jpeg"),
                     quality=quality,
                     width=w,
+                    purpose=query.get("purpose", ""),
                 )
                 self._send_binary(st, data, media)
                 return

@@ -197,25 +197,63 @@ class HeadlessRuntime:
         return self.settings_store.update(patch)
 
     def get_cloud_status(self, *, live: bool = True) -> dict[str, Any]:
-        # Avoid fighting over chromedriver while an isolated task worker owns the browser
-        if self.is_task_running():
+        # Avoid fighting over chromedriver while an isolated task worker owns the same browser
+        task_running = self.is_task_running()
+        if task_running and not self.cloud.has_dedicated_login_cdp():
             st = self.cloud.get_status(live=False)
             st["worker_active"] = True
             return st
         st = self.cloud.get_status(live=live)
-        st["worker_active"] = False
+        st["worker_active"] = task_running
         return st
 
-    def ensure_browser_started(self, *, account_tag: str | None = None) -> dict[str, Any]:
+    def ensure_browser_started(
+        self,
+        *,
+        account_tag: str | None = None,
+        purpose: str = "login",
+    ) -> dict[str, Any]:
+        norm = (purpose or "login").strip().lower()
+        if norm not in ("login", "task"):
+            raise ValueError(f"Unsupported purpose: {purpose}")
         if self.is_task_running():
-            raise RuntimeError("当前有任务正在执行，请等待任务结束或先停止任务后再操作浏览器")
-        return self.cloud.start(account_tag=account_tag)
+            if norm == "task" or not self.cloud.has_dedicated_login_cdp():
+                raise RuntimeError("当前有任务正在执行，请等待任务结束或先停止任务后再操作浏览器")
+        return self.cloud.start(account_tag=account_tag, purpose=norm)
 
-    def stop_browser(self) -> dict[str, Any]:
-        return self.cloud.stop(navigate_blank=True)
+    def stop_browser(self, *, purpose: str = "all") -> dict[str, Any]:
+        """Detach/stop browser for the requested purpose ('login' | 'task' | 'all').
+
+        `purpose="login"` ONLY detaches/stops CloudBrowserBridge (parking :9223 tab on
+        about:blank and releasing its chromedriver), never touching running task workers on :9222.
+        """
+        norm = (purpose or "all").strip().lower()
+        if norm not in ("login", "task", "all"):
+            raise ValueError(f"Unsupported purpose: {purpose}")
+        if norm == "login":
+            # Only detach/stop CloudBrowserBridge (login session); never stop running tasks
+            if self.is_task_running() and not self.cloud.has_dedicated_login_cdp():
+                st = self.cloud.get_status(live=False)
+                st["purpose"] = "login"
+                return st
+            st = self.cloud.stop(navigate_blank=True)
+            st["purpose"] = "login"
+            return st
+        if norm == "task":
+            # In dual-browser mode, do not disconnect an active login bridge on :9223 when stopping task browser
+            if self.cloud.has_dedicated_login_cdp() and self.cloud._connected_cdp_url != self.cloud._cdp_url():
+                st = self.cloud.get_status(live=False)
+                st["purpose"] = "task"
+                return st
+            st = self.cloud.stop(navigate_blank=True)
+            st["purpose"] = "task"
+            return st
+        st = self.cloud.stop(navigate_blank=True)
+        st["purpose"] = "all"
+        return st
 
     def restart_browser(self, *, account_tag: str | None = None) -> dict[str, Any]:
-        if self.is_task_running():
+        if self.is_task_running() and not self.cloud.has_dedicated_login_cdp():
             raise RuntimeError("当前有任务正在执行，请先停止任务")
         return self.cloud.restart(account_tag=account_tag)
 
@@ -399,6 +437,9 @@ class HeadlessRuntime:
             # Explicit empty string prevents worker from picking up any stale disk cdp_url
             env["M7A_CDP_URL"] = ""
             env["CGM_BROWSER_CDP_URL"] = ""
+        # Task worker must always use task CDP (:9222), never the dedicated login CDP (:9223)
+        env["M7A_LOGIN_CDP_URL"] = ""
+        env["CGM_LOGIN_BROWSER_CDP_URL"] = ""
         b_path = detect_system_browser_path(str(cloud_cfg.get("browser_path") or ""))
         d_path = detect_system_driver_path(str(cloud_cfg.get("driver_path") or ""))
         if b_path:
@@ -820,7 +861,7 @@ class HeadlessRuntime:
         return None
 
     def operator_call(self, method: str, params: dict[str, Any] | None = None) -> tuple[bool, str, Any]:
-        if self.is_task_running():
+        if self.is_task_running() and not self.cloud.has_dedicated_login_cdp():
             return False, "Task worker is running; stop or wait before invoking remote operator", None
         return self.cloud.operator_call(method, params)
 

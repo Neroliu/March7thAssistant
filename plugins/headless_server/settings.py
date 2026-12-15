@@ -48,6 +48,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "driver_path": "",
         "profile_root": "browser_profiles",
         "cdp_url": "",
+        "login_cdp_url": "",
         "use_paid_time": False,
         "max_queue_time": 60,
         "login_timeout": 20,
@@ -71,6 +72,7 @@ _ORCHESTRATION_ENV_KEYS: tuple[tuple[str, str], ...] = (
     ("server", "port"),
     ("server", "access_token"),
     ("cloud", "cdp_url"),
+    ("cloud", "login_cdp_url"),
     ("cloud", "profile_root"),
     ("cloud", "browser_path"),
     ("cloud", "driver_path"),
@@ -137,6 +139,12 @@ class PluginSettingsStore:
             if raw_cdp is None:
                 raw_cdp = os.environ.get("CGM_BROWSER_CDP_URL", "")
             cloud["cdp_url"] = raw_cdp.strip()
+        # Explicit empty M7A_LOGIN_CDP_URL="" or CGM_LOGIN_BROWSER_CDP_URL="" disables dedicated login CDP.
+        if "M7A_LOGIN_CDP_URL" in os.environ or "CGM_LOGIN_BROWSER_CDP_URL" in os.environ:
+            raw_login_cdp = os.environ.get("M7A_LOGIN_CDP_URL")
+            if raw_login_cdp is None:
+                raw_login_cdp = os.environ.get("CGM_LOGIN_BROWSER_CDP_URL", "")
+            cloud["login_cdp_url"] = raw_login_cdp.strip()
         if os.environ.get("M7A_USE_PAID_TIME") is not None:
             cloud["use_paid_time"] = _env_bool("M7A_USE_PAID_TIME", False)
         elif os.environ.get("MARCH7TH_CLOUD_GAME_USE_PAID_TIME") is not None:
@@ -186,6 +194,8 @@ class PluginSettingsStore:
                     cloud_patch["account_tag"] = sanitize_account_tag(str(cloud_patch["account_tag"]))
                 if "M7A_CDP_URL" in os.environ or "CGM_BROWSER_CDP_URL" in os.environ:
                     cloud_patch.pop("cdp_url", None)
+                if "M7A_LOGIN_CDP_URL" in os.environ or "CGM_LOGIN_BROWSER_CDP_URL" in os.environ:
+                    cloud_patch.pop("login_cdp_url", None)
                 if os.environ.get("M7A_PROFILE_ROOT"):
                     cloud_patch.pop("profile_root", None)
                 if os.environ.get("M7A_BROWSER_PATH") or os.environ.get("MARCH7TH_BROWSER_PATH") or os.environ.get("CGM_BROWSER_PATH"):
@@ -204,6 +214,8 @@ class PluginSettingsStore:
             to_write.setdefault("server", {})["access_token"] = ""
         if "M7A_CDP_URL" in os.environ or "CGM_BROWSER_CDP_URL" in os.environ:
             to_write.setdefault("cloud", {})["cdp_url"] = ""
+        if "M7A_LOGIN_CDP_URL" in os.environ or "CGM_LOGIN_BROWSER_CDP_URL" in os.environ:
+            to_write.setdefault("cloud", {})["login_cdp_url"] = ""
         if os.environ.get("M7A_PROFILE_ROOT"):
             to_write.setdefault("cloud", {})["profile_root"] = DEFAULT_SETTINGS["cloud"]["profile_root"]
         if os.environ.get("M7A_BROWSER_PATH") or os.environ.get("MARCH7TH_BROWSER_PATH") or os.environ.get("CGM_BROWSER_PATH"):

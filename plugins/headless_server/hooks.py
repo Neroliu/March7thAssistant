@@ -15,6 +15,7 @@ import atexit
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import urllib.request
@@ -77,6 +78,83 @@ def url_matches_target(current_url: str, target_url: str) -> bool:
     if target_path and target_path != "/":
         return (parsed_cur.path or "").lower().startswith(target_path)
     return True
+
+
+def cleanup_webdriver_service(service: Any) -> None:
+    """Terminate/reap a Selenium Service's chromedriver subprocess and close pipes/log_output.
+
+    Does NOT touch any external Chromium process attached via debugger_address.
+    Sets ``service.process = None`` so ``Service.__del__()`` never issues a shutdown probe
+    against an already-reaped driver.
+    """
+    if service is None:
+        return
+    proc = getattr(service, "process", None)
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.wait(timeout=0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for stream_name in ("stdin", "stdout", "stderr"):
+            stream = getattr(proc, stream_name, None)
+            if stream is not None and hasattr(stream, "close"):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            service.process = None
+        except Exception:
+            pass
+
+    log_out = getattr(service, "log_output", None)
+    if log_out is not None and log_out not in (subprocess.PIPE, subprocess.DEVNULL):
+        try:
+            if isinstance(log_out, int) and not isinstance(log_out, bool):
+                os.close(log_out)
+            elif hasattr(log_out, "close"):
+                log_out.close()
+        except Exception:
+            pass
+        try:
+            service.log_output = subprocess.DEVNULL
+            service._owns_log_output = False
+        except Exception:
+            pass
+
+
+def _remove_hooked_new_doc_scripts(ctrl: Any) -> None:
+    ids = list(getattr(ctrl, "_new_doc_script_ids", None) or [])
+    if hasattr(ctrl, "_new_doc_script_ids"):
+        ctrl._new_doc_script_ids = []
+    driver = getattr(ctrl, "driver", None)
+    if not ids or driver is None:
+        return
+    for sid in ids:
+        try:
+            driver.execute_cdp_cmd(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                {"identifier": sid},
+            )
+        except Exception:
+            pass
 
 
 def wrap_driver_with_io_lock(driver: Any) -> threading.RLock:
@@ -207,6 +285,7 @@ def install_cloud_hooks(
     orig_close_all = CloudGameController.close_all_m7a_browser
     orig_get_args = CloudGameController._get_browser_arguments
     orig_clean_at_exit = CloudGameController._clean_at_exit
+    orig_release_attached = CloudGameController._release_attached_driver
 
     _HOOK_LOCK_STATE["originals"] = {
         "_prepare_browser_and_driver": orig_prepare,
@@ -215,6 +294,7 @@ def install_cloud_hooks(
         "close_all_m7a_browser": orig_close_all,
         "_get_browser_arguments": orig_get_args,
         "_clean_at_exit": orig_clean_at_exit,
+        "_release_attached_driver": orig_release_attached,
     }
 
     def hooked_prepare(self, browser_type: str, integrated: bool) -> tuple[str, str]:
@@ -296,12 +376,8 @@ def install_cloud_hooks(
         try:
             self.driver = webdriver.Chrome(service=service, options=options)
         except Exception as exc:
-            proc = getattr(service, "process", None)
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            cleanup_webdriver_service(service)
+            self._webdriver_service = None
             raise CloudBrowserUnavailableError(
                 f"共享 CDP ({dbg_addr}, driver={driver_path or 'auto'}) 连接失败: {type(exc).__name__}: {exc}"
             ) from exc
@@ -312,7 +388,20 @@ def install_cloud_hooks(
             self._driver_pid = None
 
         target_url = cfg_map.get("cloud_url") or self.GAME_URL
-        self._configure_pointer_lock(True)
+        self._new_doc_script_ids = []
+        try:
+            ptr_res = self.driver.execute_cdp_cmd(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {
+                    "source": self.DISABLE_POINTER_LOCK_SCRIPT,
+                    "runImmediately": True,
+                },
+            )
+            if isinstance(ptr_res, dict) and ptr_res.get("identifier"):
+                self._new_doc_script_ids.append(str(ptr_res["identifier"]))
+            self.log_debug("无窗口模式已禁用 Pointer Lock")
+        except Exception as exc:
+            self.log_warning(f"无窗口模式禁用 Pointer Lock 失败: {exc}")
 
         # Reuse an existing cloud-game tab if present; otherwise navigate active tab to target_url
         try:
@@ -369,10 +458,23 @@ def install_cloud_hooks(
         self.log_info("已通过共享 CDP 接入云游戏浏览器")
         return True
 
+    def hooked_release_attached_driver(self) -> None:
+        driver, self.driver = self.driver, None
+        if driver is None:
+            return
+        executor = getattr(driver, "command_executor", None)
+        if executor is not None and hasattr(executor, "close"):
+            try:
+                executor.close()
+            except Exception:
+                pass
+        cleanup_webdriver_service(getattr(driver, "service", None))
+
     def hooked_clean_at_exit(self) -> None:
         cfg_map = _HOOK_LOCK_STATE["config"]
         if getattr(self, "_attached_external_cdp", False) or cfg_map.get("debugger_address"):
             # Always release chromedriver on process exit without killing BrowserHub's shared Chromium
+            _remove_hooked_new_doc_scripts(self)
             self._release_attached_driver()
             return
         orig_clean_at_exit(self)
@@ -389,6 +491,7 @@ def install_cloud_hooks(
             except Exception:
                 pass
             if self.driver is not None:
+                _remove_hooked_new_doc_scripts(self)
                 try:
                     self.driver.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
                 except Exception:
@@ -414,6 +517,7 @@ def install_cloud_hooks(
     CloudGameController.close_all_m7a_browser = hooked_close_all
     CloudGameController._get_browser_arguments = hooked_get_args
     CloudGameController._clean_at_exit = hooked_clean_at_exit
+    CloudGameController._release_attached_driver = hooked_release_attached_driver
 
     _HOOK_LOCK_STATE["installed"] = True
     logger.info(

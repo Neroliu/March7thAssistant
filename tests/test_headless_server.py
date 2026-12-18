@@ -523,7 +523,8 @@ class TestHeadlessApiService(unittest.TestCase):
             # Simulate an active task worker running on :9222 AND a connected login bridge on :9223
             fake_login_drv = mock.MagicMock()
             fake_login_drv.current_url = "https://sr.mihoyo.com/cloud"
-            fake_login_drv.service.process.poll.return_value = None
+            fake_login_proc = fake_login_drv.service.process
+            fake_login_proc.poll.return_value = None
             self.runtime.cloud._driver = fake_login_drv
             self.runtime.cloud._owns_browser = False
             self.runtime.cloud._connected_cdp_url = "http://127.0.0.1:9223"
@@ -562,7 +563,9 @@ class TestHeadlessApiService(unittest.TestCase):
                 fake_login_drv.execute_cdp_cmd.assert_any_call("Emulation.clearDeviceMetricsOverride", {})
                 fake_login_drv.get.assert_called_once_with("about:blank")
                 fake_login_drv.quit.assert_not_called()
-                fake_login_drv.service.process.terminate.assert_called_once()
+                fake_login_drv.command_executor.close.assert_called_once()
+                fake_login_proc.terminate.assert_called_once()
+                self.assertIsNone(fake_login_drv.service.process)
                 self.assertIsNone(self.runtime.cloud._driver)
 
             # Invalid purpose returns 400
@@ -758,6 +761,314 @@ class TestHeadlessApiService(unittest.TestCase):
         self.assertEqual(st4["last_result"], "completed")
         self.assertEqual(st4["last_error"], "")
         self.assertEqual(st4["warning"], "")
+
+
+class TestCloudBridgeMemoryLeakFixes(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.runtime = HeadlessRuntime(
+            repo_root=REPO_ROOT,
+            data_dir=root / "userdata",
+            configs_dir=root / "configs",
+            logs_dir=root / "logs",
+        )
+        self.bridge = self.runtime.cloud
+
+    def tearDown(self):
+        self.runtime.shutdown()
+        self._tmp.cleanup()
+
+    def test_new_doc_script_tracked_and_removed_on_stop_and_detach(self):
+        with mock.patch.dict(
+            os.environ,
+            {"M7A_CDP_URL": "http://127.0.0.1:9222", "M7A_LOGIN_CDP_URL": ""},
+            clear=False,
+        ):
+            fake_drv = mock.MagicMock()
+            fake_drv.current_url = "https://sr.mihoyo.com/cloud"
+            fake_drv.window_handles = ["tab-1"]
+            fake_drv.execute_script.return_value = {"state": "login", "logged_in": False}
+            fake_drv.execute_cdp_cmd.return_value = {"identifier": "script-42"}
+            fake_proc = fake_drv.service.process
+            fake_proc.poll.return_value = None
+
+            with (
+                mock.patch.object(self.bridge, "_probe_cdp_endpoint", return_value=True),
+                mock.patch("selenium.webdriver.Chrome", return_value=fake_drv),
+            ):
+                self.bridge.start(navigate=False)
+                self.assertEqual(self.bridge._new_doc_script_ids, ["script-42"])
+
+                self.bridge.stop(navigate_blank=True)
+                fake_drv.execute_cdp_cmd.assert_any_call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": "script-42"},
+                )
+                self.assertEqual(self.bridge._new_doc_script_ids, [])
+
+            # Also verify detach_for_worker() removes tracked script before releasing
+            fake_drv2 = mock.MagicMock()
+            fake_drv2.current_url = "https://sr.mihoyo.com/cloud"
+            fake_drv2.window_handles = ["tab-1"]
+            fake_drv2.execute_script.return_value = {"state": "login", "logged_in": False}
+            fake_drv2.execute_cdp_cmd.return_value = {"identifier": "script-99"}
+            fake_drv2.service.process.poll.return_value = None
+
+            with (
+                mock.patch.object(self.bridge, "_probe_cdp_endpoint", return_value=True),
+                mock.patch("selenium.webdriver.Chrome", return_value=fake_drv2),
+            ):
+                self.bridge.start(navigate=False)
+                self.assertEqual(self.bridge._new_doc_script_ids, ["script-99"])
+                self.bridge.detach_for_worker()
+                fake_drv2.execute_cdp_cmd.assert_any_call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": "script-99"},
+                )
+                self.assertEqual(self.bridge._new_doc_script_ids, [])
+                self.assertIsNone(self.bridge._driver)
+
+    def test_start_defers_chrome_service_and_cleans_up_on_webdriver_failure(self):
+        # 1. CDP probe fails -> ChromeService must NOT be instantiated
+        with mock.patch.dict(
+            os.environ,
+            {"M7A_CDP_URL": "http://127.0.0.1:9222", "M7A_LOGIN_CDP_URL": ""},
+            clear=False,
+        ):
+            with (
+                mock.patch.object(self.bridge, "_probe_cdp_endpoint", return_value=False),
+                mock.patch("selenium.webdriver.chrome.service.Service") as svc_cls,
+            ):
+                with self.assertRaises(CloudBrowserUnavailableError):
+                    self.bridge.start(navigate=False)
+                svc_cls.assert_not_called()
+
+        # 2. Standalone browser_path missing -> ChromeService must NOT be instantiated
+        with mock.patch.dict(
+            os.environ,
+            {"M7A_CDP_URL": "", "CGM_BROWSER_CDP_URL": "", "M7A_LOGIN_CDP_URL": "", "CGM_LOGIN_BROWSER_CDP_URL": ""},
+            clear=False,
+        ):
+            with (
+                mock.patch("plugins.headless_server.cloud_bridge.detect_system_browser_path", return_value=""),
+                mock.patch("selenium.webdriver.chrome.service.Service") as svc_cls,
+            ):
+                with self.assertRaises(CloudBrowserUnavailableError):
+                    self.bridge.start(navigate=False)
+                svc_cls.assert_not_called()
+
+        # 3. webdriver.Chrome raises -> service.process terminated+killed+reaped, pipes & log_output closed, process=None
+        with mock.patch.dict(
+            os.environ,
+            {"M7A_CDP_URL": "http://127.0.0.1:9222", "M7A_LOGIN_CDP_URL": ""},
+            clear=False,
+        ):
+            fake_service = mock.MagicMock()
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            fake_proc.wait.side_effect = [TimeoutError("hang"), 0]
+            fake_log = mock.MagicMock()
+            fake_service.process = fake_proc
+            fake_service.log_output = fake_log
+
+            with (
+                mock.patch.object(self.bridge, "_probe_cdp_endpoint", return_value=True),
+                mock.patch("selenium.webdriver.chrome.service.Service", return_value=fake_service),
+                mock.patch("selenium.webdriver.Chrome", side_effect=RuntimeError("session failed")),
+            ):
+                with self.assertRaises(CloudBrowserUnavailableError):
+                    self.bridge.start(navigate=False)
+
+            fake_proc.terminate.assert_called_once()
+            fake_proc.kill.assert_called_once()
+            self.assertEqual(fake_proc.wait.call_count, 2)
+            fake_proc.stdin.close.assert_called_once()
+            fake_proc.stdout.close.assert_called_once()
+            fake_proc.stderr.close.assert_called_once()
+            fake_log.close.assert_called_once()
+            self.assertIsNone(fake_service.process)
+
+    def test_release_driver_closes_executor_reaps_kill_and_clears_service_process(self):
+        fake_drv = mock.MagicMock()
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.wait.side_effect = [TimeoutError("stuck"), 0]
+        fake_log = mock.MagicMock()
+        fake_drv.service.process = fake_proc
+        fake_drv.service.log_output = fake_log
+
+        self.bridge._driver = fake_drv
+        self.bridge._owns_browser = False
+        self.bridge._release_driver_locked(close_browser=False)
+
+        fake_drv.quit.assert_not_called()
+        fake_drv.command_executor.close.assert_called_once()
+        fake_proc.terminate.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(fake_proc.wait.call_args_list, [mock.call(timeout=2), mock.call(timeout=1)])
+        fake_proc.stdin.close.assert_called_once()
+        fake_proc.stdout.close.assert_called_once()
+        fake_proc.stderr.close.assert_called_once()
+        fake_log.close.assert_called_once()
+        self.assertIsNone(fake_drv.service.process)
+
+    def test_is_connected_closes_owned_browser_on_disconnect(self):
+        # Owned standalone browser -> must call drv.quit() on error so Chromium is not orphaned
+        owned_drv = mock.MagicMock()
+        type(owned_drv).current_url = mock.PropertyMock(side_effect=RuntimeError("disconnected"))
+        self.bridge._driver = owned_drv
+        self.bridge._owns_browser = True
+
+        self.assertFalse(self.bridge.is_connected())
+        owned_drv.quit.assert_called_once()
+        owned_drv.command_executor.close.assert_called_once()
+        self.assertIsNone(self.bridge._driver)
+
+        # Shared CDP browser -> must NOT call drv.quit(), only detach chromedriver
+        shared_drv = mock.MagicMock()
+        type(shared_drv).current_url = mock.PropertyMock(side_effect=RuntimeError("disconnected"))
+        shared_proc = shared_drv.service.process
+        shared_proc.poll.return_value = None
+        self.bridge._driver = shared_drv
+        self.bridge._owns_browser = False
+
+        self.assertFalse(self.bridge.is_connected())
+        shared_drv.quit.assert_not_called()
+        shared_drv.command_executor.close.assert_called_once()
+        shared_proc.terminate.assert_called_once()
+        self.assertIsNone(shared_drv.service.process)
+
+    def test_stop_closes_extra_window_handles_and_clears_qr_cache(self):
+        fake_drv = mock.MagicMock()
+        fake_drv.window_handles = ["h1", "h2", "h3"]
+        fake_drv.service.process.poll.return_value = None
+        self.bridge._driver = fake_drv
+        self.bridge._owns_browser = False
+        self.bridge._qr_bytes = b"fake-qr-bytes"
+        self.bridge._qr_link = "https://user.mihoyo.com/qr"
+        self.bridge._qr_updated_at = 12345.0
+
+        self.bridge.stop(navigate_blank=True)
+
+        self.assertEqual(
+            fake_drv.switch_to.window.call_args_list,
+            [mock.call("h2"), mock.call("h3"), mock.call("h1")],
+        )
+        self.assertEqual(fake_drv.close.call_count, 2)
+        fake_drv.get.assert_called_once_with("about:blank")
+        self.assertEqual(self.bridge._qr_bytes, b"")
+        self.assertEqual(self.bridge._qr_link, "")
+        self.assertEqual(self.bridge._qr_updated_at, 0.0)
+
+    def test_hooks_new_doc_script_tracked_and_removed_on_stop_and_failure_cleanup(self):
+        from types import SimpleNamespace
+        from module.game.cloud import CloudGameController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            install_cloud_hooks(
+                cdp_url="http://127.0.0.1:9222",
+                profile_root=tmp,
+                account_tag="acc1",
+                driver_path="/usr/bin/chromedriver",
+            )
+            try:
+                fake_cfg = SimpleNamespace(
+                    browser_headless_enable=True,
+                    browser_type="chromium",
+                    browser_scale_factor=1.0,
+                    browser_persistent_enable=True,
+                    cloud_game_fullscreen_enable=False,
+                    browser_launch_argument=[],
+                    auto_battle_detect_enable=False,
+                )
+                ctrl = object.__new__(CloudGameController)
+                ctrl.driver = None
+                ctrl.cfg = fake_cfg
+                ctrl.logger = mock.MagicMock()
+                ctrl._headless_override = None
+                ctrl._preserve_browser_on_exit = True
+                ctrl._exit_cleanup_registered = True
+                ctrl.last_start_error = ""
+                ctrl.user_profile_path = tmp
+                ctrl._wait_game_page_loaded = mock.MagicMock()
+                ctrl._confirm_viewport_resolution = mock.MagicMock()
+                ctrl._load_initial_local_storage = mock.MagicMock(return_value=False)
+                ctrl._refresh_page = mock.MagicMock()
+
+                fake_drv = mock.MagicMock()
+                fake_drv.window_handles = ["h1"]
+                fake_drv.current_url = "https://sr.mihoyo.com/cloud/#/home"
+                fake_proc = fake_drv.service.process
+                fake_proc.pid = 54321
+                fake_proc.poll.return_value = None
+                fake_drv.execute_script.return_value = True
+
+                def cdp_side_effect(cmd, params):
+                    if cmd == "Page.addScriptToEvaluateOnNewDocument":
+                        return {"identifier": "hook-script-7"}
+                    if cmd == "Runtime.evaluate":
+                        return {"result": {"value": False}}
+                    return {}
+
+                fake_drv.execute_cdp_cmd.side_effect = cdp_side_effect
+
+                with (
+                    mock.patch("plugins.headless_server.hooks.probe_cdp_endpoint", return_value=True),
+                    mock.patch("plugins.headless_server.hooks.detect_system_driver_path", return_value="/usr/bin/chromedriver"),
+                    mock.patch("selenium.webdriver.Chrome", return_value=fake_drv),
+                ):
+                    self.assertTrue(ctrl.start_game_process(headless=True))
+                    self.assertEqual(ctrl._new_doc_script_ids, ["hook-script-7"])
+
+                self.assertTrue(ctrl.stop_game())
+                fake_drv.execute_cdp_cmd.assert_any_call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": "hook-script-7"},
+                )
+                self.assertEqual(ctrl._new_doc_script_ids, [])
+                fake_drv.command_executor.close.assert_called_once()
+                fake_proc.terminate.assert_called_once()
+                self.assertIsNone(fake_drv.service.process)
+            finally:
+                uninstall_cloud_hooks()
+
+    def test_pil_context_managers_for_jpeg_resize_and_captcha_crop(self):
+        import base64
+        import io
+        from PIL import Image
+
+        # Create a small in-memory 200x100 PNG/JPEG test image
+        with Image.new("RGB", (200, 100), color=(10, 20, 30)) as sample:
+            jpg_buf = io.BytesIO()
+            sample.save(jpg_buf, format="JPEG")
+            raw_jpg_b64 = base64.b64encode(jpg_buf.getvalue()).decode("ascii")
+            png_buf = io.BytesIO()
+            sample.save(png_buf, format="PNG")
+            raw_png = png_buf.getvalue()
+
+        fake_drv = mock.MagicMock()
+        fake_drv.current_url = "https://sr.mihoyo.com/cloud"
+        fake_drv.execute_cdp_cmd.return_value = {"data": raw_jpg_b64}
+        self.bridge._driver = fake_drv
+
+        resized_bytes = self.bridge.capture_jpeg(quality=80, width=100)
+        self.assertIsNotNone(resized_bytes)
+        with Image.open(io.BytesIO(resized_bytes)) as out_jpg:
+            self.assertEqual(out_jpg.size, (100, 50))
+
+        with (
+            mock.patch.object(
+                self.bridge,
+                "login_status",
+                return_value={"captcha_required": True, "captcha": {"box": {"x": 10, "y": 10, "width": 60, "height": 40}}},
+            ),
+            mock.patch.object(self.bridge, "capture_png", return_value=raw_png),
+        ):
+            cropped_bytes = self.bridge.login_get_captcha_image()
+            self.assertIsNotNone(cropped_bytes)
+            with Image.open(io.BytesIO(cropped_bytes)) as out_png:
+                self.assertEqual(out_png.size, (60, 40))
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from typing import Any
 
 from plugins.headless_server import CloudBrowserUnavailableError
 from plugins.headless_server.hooks import (
+    cleanup_webdriver_service,
     detect_system_browser_path,
     detect_system_driver_path,
     parse_cdp_debugger_address,
@@ -147,6 +148,7 @@ class CloudBrowserBridge:
         self._qr_bytes: bytes = b""
         self._qr_link: str = ""
         self._qr_updated_at: float = 0.0
+        self._new_doc_script_ids: list[str] = []
 
     def _cloud_cfg(self) -> dict[str, Any]:
         return dict(self.settings_store.get().get("cloud") or {})
@@ -189,7 +191,7 @@ class CloudBrowserBridge:
                 _ = self._driver.current_url
                 return True
             except Exception:
-                self._release_driver_locked(close_browser=False)
+                self._release_driver_locked(close_browser=self._owns_browser)
                 return False
 
     def _probe_cdp_endpoint(self, cdp_url: str) -> bool:
@@ -218,6 +220,8 @@ class CloudBrowserBridge:
                 return self.get_status(live=True)
 
             if self._driver is not None:
+                if not self._owns_browser:
+                    self._remove_new_doc_scripts_locked()
                 self._release_driver_locked(close_browser=self._owns_browser)
 
             from selenium import webdriver
@@ -226,12 +230,8 @@ class CloudBrowserBridge:
 
             driver_path = detect_system_driver_path(str(cfg.get("driver_path") or ""))
             browser_path = detect_system_browser_path(str(cfg.get("browser_path") or ""))
-            service = (
-                ChromeService(executable_path=driver_path, log_output=os.devnull)
-                if driver_path
-                else ChromeService(log_output=os.devnull)
-            )
             options = ChromeOptions()
+            owns_browser = False
 
             if cdp_url:
                 if not self._probe_cdp_endpoint(cdp_url):
@@ -239,7 +239,7 @@ class CloudBrowserBridge:
                     raise CloudBrowserUnavailableError(self._last_error)
                 dbg_addr = parse_cdp_debugger_address(cdp_url)
                 options.debugger_address = dbg_addr
-                self._owns_browser = False
+                owns_browser = False
                 logger.info("Connecting CloudBrowserBridge to shared CDP %s", dbg_addr)
             else:
                 if not browser_path:
@@ -271,24 +271,35 @@ class CloudBrowserBridge:
                     options.add_argument("--no-sandbox")
                     options.add_argument("--disable-setuid-sandbox")
                     options.add_argument("--disable-dev-shm-usage")
-                self._owns_browser = True
+                owns_browser = True
                 logger.info("Launching standalone Chromium (%s) for account=%s", browser_path, tag)
 
+            service = (
+                ChromeService(executable_path=driver_path, log_output=os.devnull)
+                if driver_path
+                else ChromeService(log_output=os.devnull)
+            )
             try:
                 self._driver = webdriver.Chrome(service=service, options=options)
             except Exception as exc:
+                cleanup_webdriver_service(service)
                 self._last_error = f"浏览器启动/连接失败: {exc}"
                 self._driver = None
+                self._owns_browser = False
                 raise CloudBrowserUnavailableError(self._last_error) from exc
 
+            self._owns_browser = owns_browser
             self._account_tag = tag
             self._connected_cdp_url = cdp_url
             self._last_error = ""
+            self._new_doc_script_ids.clear()
             try:
-                self._driver.execute_cdp_cmd(
+                res = self._driver.execute_cdp_cmd(
                     "Page.addScriptToEvaluateOnNewDocument",
                     {"source": _DISABLE_POINTER_LOCK_JS, "runImmediately": True},
                 )
+                if isinstance(res, dict) and res.get("identifier"):
+                    self._new_doc_script_ids.append(str(res["identifier"]))
             except Exception:
                 pass
             if navigate:
@@ -350,30 +361,49 @@ class CloudBrowserBridge:
         except Exception:
             pass
 
+    def _remove_new_doc_scripts_locked(self) -> None:
+        ids = list(self._new_doc_script_ids)
+        self._new_doc_script_ids.clear()
+        if not ids or self._driver is None:
+            return
+        for sid in ids:
+            try:
+                self._driver.execute_cdp_cmd(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": sid},
+                )
+            except Exception:
+                pass
+
     def _release_driver_locked(self, *, close_browser: bool) -> None:
         drv, self._driver = self._driver, None
         owns = self._owns_browser
         self._owns_browser = False
         self._connected_cdp_url = ""
+        self._new_doc_script_ids.clear()
         if drv is None:
             return
+        executor = getattr(drv, "command_executor", None)
         if close_browser and owns:
             try:
                 drv.quit()
-                return
+            except Exception:
+                cleanup_webdriver_service(getattr(drv, "service", None))
+            finally:
+                if executor is not None and hasattr(executor, "close"):
+                    try:
+                        executor.close()
+                    except Exception:
+                        pass
+            return
+        # Detach without closing external shared Chromium: close urllib3 pool and
+        # terminate/reap only our chromedriver service process.
+        if executor is not None and hasattr(executor, "close"):
+            try:
+                executor.close()
             except Exception:
                 pass
-        # Detach without closing external shared Chromium: terminate only our chromedriver service process
-        proc = getattr(getattr(drv, "service", None), "process", None)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        cleanup_webdriver_service(getattr(drv, "service", None))
 
     def detach_for_worker(self) -> None:
         """Release chromedriver handle before launching an isolated task worker subprocess.
@@ -394,15 +424,40 @@ class CloudBrowserBridge:
                     )
                     return
             # In standalone mode, close the browser so the worker can lock the same profile cleanly.
-            # In shared single-CDP mode, only detach chromedriver while keeping BrowserHub's Chromium alive.
+            # In shared single-CDP mode, remove injected scripts and detach chromedriver while keeping Chromium alive.
+            if not self._owns_browser:
+                self._remove_new_doc_scripts_locked()
             self._release_driver_locked(close_browser=self._owns_browser)
 
     def stop(self, *, navigate_blank: bool = True) -> dict[str, Any]:
         with self._lock:
             if self._driver is not None:
+                if not self._owns_browser:
+                    self._remove_new_doc_scripts_locked()
                 if not self._owns_browser and navigate_blank:
                     try:
                         self._driver.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
+                    except Exception:
+                        pass
+                    try:
+                        handles = list(self._driver.window_handles or [])
+                        if len(handles) > 1:
+                            keep = handles[0]
+                            for extra in handles[1:]:
+                                try:
+                                    self._driver.switch_to.window(extra)
+                                    self._driver.close()
+                                except Exception:
+                                    pass
+                            try:
+                                self._driver.switch_to.window(keep)
+                            except Exception:
+                                pass
+                        elif handles:
+                            try:
+                                self._driver.switch_to.window(handles[0])
+                            except Exception:
+                                pass
                     except Exception:
                         pass
                     try:
@@ -410,6 +465,9 @@ class CloudBrowserBridge:
                     except Exception:
                         pass
                 self._release_driver_locked(close_browser=self._owns_browser)
+            self._qr_bytes = b""
+            self._qr_link = ""
+            self._qr_updated_at = 0.0
             self._last_state = "stopped"
             return self.get_status(live=False)
 
@@ -502,13 +560,13 @@ class CloudBrowserBridge:
                 if width and width > 0 and width < self.VIEWPORT_WIDTH:
                     from PIL import Image
 
-                    im = Image.open(io.BytesIO(raw))
-                    ratio = width / float(im.width)
-                    new_h = max(1, int(im.height * ratio))
-                    im = im.resize((width, new_h), Image.Resampling.BILINEAR)
-                    buf = io.BytesIO()
-                    im.save(buf, format="JPEG", quality=q)
-                    return buf.getvalue()
+                    with Image.open(io.BytesIO(raw)) as im:
+                        ratio = width / float(im.width)
+                        new_h = max(1, int(im.height * ratio))
+                        with im.resize((width, new_h), Image.Resampling.BILINEAR) as resized:
+                            buf = io.BytesIO()
+                            resized.save(buf, format="JPEG", quality=q)
+                            return buf.getvalue()
                 return raw
             except Exception as exc:
                 logger.debug("capture_jpeg failed: %s", exc)
@@ -894,15 +952,16 @@ class CloudBrowserBridge:
                 try:
                     from PIL import Image
 
-                    im = Image.open(io.BytesIO(png))
-                    left = max(0, int(box["x"]))
-                    top = max(0, int(box["y"]))
-                    right = min(im.width, int(box["x"] + box["width"]))
-                    bottom = min(im.height, int(box["y"] + box["height"]))
-                    if right > left and bottom > top:
-                        buf = io.BytesIO()
-                        im.crop((left, top, right, bottom)).save(buf, format="PNG")
-                        return buf.getvalue()
+                    with Image.open(io.BytesIO(png)) as im:
+                        left = max(0, int(box["x"]))
+                        top = max(0, int(box["y"]))
+                        right = min(im.width, int(box["x"] + box["width"]))
+                        bottom = min(im.height, int(box["y"] + box["height"]))
+                        if right > left and bottom > top:
+                            with im.crop((left, top, right, bottom)) as cropped:
+                                buf = io.BytesIO()
+                                cropped.save(buf, format="PNG")
+                                return buf.getvalue()
                 except Exception:
                     pass
             return png

@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from plugins.headless_server import CloudBrowserUnavailableError
+from plugins.headless_server import CloudBrowserUnavailableError, EXIT_ERROR, EXIT_OK, EXIT_PARTIAL
 from plugins.headless_server.hooks import (
     install_cloud_hooks,
     install_no_notify_hook,
@@ -592,6 +592,172 @@ class TestHeadlessApiService(unittest.TestCase):
             # Must not fire twice on the same date
             self.assertFalse(sched.tick(datetime(2026, 12, 9, 5, 30)))
             run_mock.assert_called_once()
+
+    def test_concurrent_task_config_reads_thread_safe(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        task_ids = ["main", "daily", "power", "currencywarstemp", "universe", "unknowable"]
+
+        def _read(idx: int) -> str:
+            tid = task_ids[idx % len(task_ids)]
+            cfg = self.runtime.task_catalog.get_task_config(tid)
+            return cfg["id"]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_read, range(24)))
+        self.assertEqual(len(results), 24)
+
+    def test_run_tasks_blocking_exit_codes(self):
+        with (
+            mock.patch("plugins.headless_server.runtime.install_cloud_hooks"),
+            mock.patch("plugins.headless_server.runtime.install_no_notify_hook"),
+        ):
+            for side_effect, expected_rc in (
+                (SystemExit(0), 0),
+                (SystemExit(None), 0),
+                (SystemExit(False), 0),
+                (SystemExit(1), 1),
+                (SystemExit(True), 1),
+                (SystemExit("fatal message"), 1),
+                (RuntimeError("boom"), 1),
+            ):
+                with mock.patch("plugins.headless_server.runtime.runpy.run_path", side_effect=side_effect):
+                    rc = self.runtime.run_tasks_blocking(["main"], exit_browser_after=False, notify=False)
+                self.assertEqual(rc, expected_rc, f"side_effect={side_effect!r}")
+
+    def test_run_tasks_blocking_partial_vs_fatal_exit_code(self):
+        from types import SimpleNamespace
+
+        with (
+            mock.patch("plugins.headless_server.runtime.install_cloud_hooks"),
+            mock.patch("plugins.headless_server.runtime.install_no_notify_hook"),
+        ):
+            # steps_finished=True + SystemExit(1) => EXIT_PARTIAL
+            fake_runs_partial = SimpleNamespace(_current_session=SimpleNamespace(record={"steps_finished": True}))
+            with (
+                mock.patch.dict(sys.modules, {"utils.runs": fake_runs_partial}),
+                mock.patch("plugins.headless_server.runtime.runpy.run_path", side_effect=SystemExit(1)),
+            ):
+                rc = self.runtime.run_tasks_blocking(["main"], exit_browser_after=False, notify=False)
+            self.assertEqual(rc, EXIT_PARTIAL)
+
+            # steps_finished=False + SystemExit(1) => EXIT_ERROR
+            fake_runs_fatal = SimpleNamespace(_current_session=SimpleNamespace(record={"steps_finished": False}))
+            with (
+                mock.patch.dict(sys.modules, {"utils.runs": fake_runs_fatal}),
+                mock.patch("plugins.headless_server.runtime.runpy.run_path", side_effect=SystemExit(1)),
+            ):
+                rc = self.runtime.run_tasks_blocking(["main"], exit_browser_after=False, notify=False)
+            self.assertEqual(rc, EXIT_ERROR)
+
+            # Unhandled Exception must stay EXIT_ERROR even if a session exists
+            with (
+                mock.patch.dict(sys.modules, {"utils.runs": fake_runs_partial}),
+                mock.patch("plugins.headless_server.runtime.runpy.run_path", side_effect=RuntimeError("crash")),
+            ):
+                rc = self.runtime.run_tasks_blocking(["main"], exit_browser_after=False, notify=False)
+            self.assertEqual(rc, EXIT_ERROR)
+
+    def test_worker_sequence_partial_completion_and_warning_summary(self):
+        def _make_proc(lines: list[str], rc: int) -> mock.MagicMock:
+            proc = mock.MagicMock()
+            proc.pid = 12345
+            proc.stdout = iter([ln + "\n" for ln in lines])
+            proc.wait.return_value = rc
+            return proc
+
+        # 1. Single task returning EXIT_PARTIAL with inner sub-step errors + generic wrapper
+        partial_proc = _make_proc(
+            [
+                "2026-12-18 04:21:20,000 | INFO | 开始执行日常准备",
+                "2026-12-18 04:21:28,100 | ERROR | 兑换码失败：网络超时",
+                "2026-12-18 04:21:29,200 | ERROR | 兑换码失败：网络超时",
+                "2026-12-18 04:21:30,300 | ERROR | 历战余响未完成",
+                "2026-12-18 04:21:32,154 | ERROR | 日常准备未完成",
+            ],
+            EXIT_PARTIAL,
+        )
+        with mock.patch("plugins.headless_server.runtime.subprocess.Popen", return_value=partial_proc):
+            self.runtime._run_worker_sequence(
+                tasks=["main"],
+                workflow_name="",
+                workflow_step_path="",
+                account_tag="default",
+                exit_browser_after=True,
+                notify=False,
+                run_id="test-partial-1",
+            )
+        st = self.runtime.get_task_status()
+        self.assertEqual(st["last_exit_code"], EXIT_OK)
+        self.assertEqual(st["last_error"], "")
+        self.assertEqual(st["error"], "")
+        self.assertEqual(st["last_result"], "completed_with_warnings")
+        self.assertEqual(st["warning"], st["last_warning"])
+        self.assertEqual(st["warning"], "兑换码失败：网络超时；历战余响未完成；日常准备未完成")
+
+        # 2. Multi-task run: EXIT_PARTIAL followed by EXIT_OK must continue and keep completed_with_warnings
+        procs = [
+            _make_proc(
+                [
+                    "2026-12-18 04:21:30,100 | ERROR | 清体力未完成",
+                    "2026-12-18 04:21:32,154 | ERROR | 日常准备未完成",
+                ],
+                EXIT_PARTIAL,
+            ),
+            _make_proc(["2026-12-18 04:22:00,000 | INFO | 任务完成"], EXIT_OK),
+        ]
+        with mock.patch("plugins.headless_server.runtime.subprocess.Popen", side_effect=procs) as popen_mock:
+            self.runtime._run_worker_sequence(
+                tasks=["daily", "power"],
+                workflow_name="",
+                workflow_step_path="",
+                account_tag="default",
+                exit_browser_after=True,
+                notify=False,
+                run_id="test-partial-2",
+            )
+        self.assertEqual(popen_mock.call_count, 2)
+        st2 = self.runtime.get_task_status()
+        self.assertEqual(st2["last_exit_code"], EXIT_OK)
+        self.assertEqual(st2["last_error"], "")
+        self.assertEqual(st2["last_result"], "completed_with_warnings")
+        self.assertEqual(st2["warning"], "清体力未完成；日常准备未完成")
+
+        # 3. Fatal failure (EXIT_ERROR) must still fail the run
+        fatal_proc = _make_proc(["2026-12-18 04:25:00,000 | ERROR | 启动或连接浏览器失败"], EXIT_ERROR)
+        with mock.patch("plugins.headless_server.runtime.subprocess.Popen", return_value=fatal_proc):
+            self.runtime._run_worker_sequence(
+                tasks=["main"],
+                workflow_name="",
+                workflow_step_path="",
+                account_tag="default",
+                exit_browser_after=True,
+                notify=False,
+                run_id="test-fatal-1",
+            )
+        st3 = self.runtime.get_task_status()
+        self.assertEqual(st3["last_exit_code"], EXIT_ERROR)
+        self.assertEqual(st3["last_result"], "failed")
+        self.assertIn("启动或连接浏览器失败", st3["last_error"])
+        self.assertEqual(st3["warning"], "")
+
+        # 4. Clean success (EXIT_OK) sets last_result="completed" and clears warning/error
+        ok_proc = _make_proc(["2026-12-18 04:30:00,000 | INFO | 全部完成"], EXIT_OK)
+        with mock.patch("plugins.headless_server.runtime.subprocess.Popen", return_value=ok_proc):
+            self.runtime._run_worker_sequence(
+                tasks=["main"],
+                workflow_name="",
+                workflow_step_path="",
+                account_tag="default",
+                exit_browser_after=True,
+                notify=False,
+                run_id="test-ok-1",
+            )
+        st4 = self.runtime.get_task_status()
+        self.assertEqual(st4["last_exit_code"], EXIT_OK)
+        self.assertEqual(st4["last_result"], "completed")
+        self.assertEqual(st4["last_error"], "")
+        self.assertEqual(st4["warning"], "")
 
 
 if __name__ == "__main__":

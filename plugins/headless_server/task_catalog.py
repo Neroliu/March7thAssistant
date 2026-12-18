@@ -115,12 +115,22 @@ class M7aTaskCatalog:
         self.config_path = self.data_dir / "config.yaml"
         self.workflows_dir = self.data_dir / "workflows"
         self._lock = threading.RLock()
-        self._yaml = YAML()
-        self._yaml.preserve_quotes = True
 
         self._secret_keys: set[str] = set()
         self._settings_by_page: dict[str, list[dict[str, Any]]] = {}
         self._load_metadata()
+
+    @staticmethod
+    def _new_yaml() -> YAML:
+        """Return a fresh ruamel YAML instance.
+
+        ruamel's YAML object keeps parser/composer/constructor state on the instance and is NOT
+        thread-safe; sharing one across concurrent HTTP handler threads corrupts the scanner buffer
+        (``IndexError: string index out of range`` / ``ComposerError: expected a single document``).
+        """
+        yml = YAML()
+        yml.preserve_quotes = True
+        return yml
 
     def _load_metadata(self) -> None:
         try:
@@ -157,15 +167,16 @@ class M7aTaskCatalog:
     def _load_default_yaml(self) -> dict[str, Any]:
         if not self.example_path.is_file():
             return {}
-        with open(self.example_path, "r", encoding="utf-8") as f:
-            loaded = self._yaml.load(f)
+        with self._lock:
+            with open(self.example_path, "r", encoding="utf-8") as f:
+                loaded = self._new_yaml().load(f)
         return _to_plain(loaded) if isinstance(loaded, dict) else {}
 
     def ensure_config_exists(self) -> Path:
         with self._lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             if not self.config_path.is_file() and self.example_path.is_file():
-                defaults = self._yaml.load(self.example_path.read_text(encoding="utf-8"))
+                defaults = self._new_yaml().load(self.example_path.read_text(encoding="utf-8"))
                 if isinstance(defaults, dict):
                     defaults["cloud_game_enable"] = True
                     defaults["browser_headless_enable"] = True
@@ -180,7 +191,7 @@ class M7aTaskCatalog:
         fd, tmp = tempfile.mkstemp(prefix=".config_", suffix=".yaml.tmp", dir=str(self.data_dir))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                self._yaml.dump(doc, f)
+                self._new_yaml().dump(doc, f)
             os.replace(tmp, self.config_path)
         except Exception:
             try:
@@ -195,7 +206,7 @@ class M7aTaskCatalog:
             if self.config_path.is_file():
                 try:
                     with open(self.config_path, "r", encoding="utf-8") as f:
-                        user_cfg = self._yaml.load(f)
+                        user_cfg = self._new_yaml().load(f)
                     if isinstance(user_cfg, dict):
                         merged.update(_to_plain(user_cfg))
                 except Exception:
@@ -214,12 +225,12 @@ class M7aTaskCatalog:
             doc: Any = {}
             if self.config_path.is_file():
                 with open(self.config_path, "r", encoding="utf-8") as f:
-                    loaded = self._yaml.load(f)
+                    loaded = self._new_yaml().load(f)
                 if isinstance(loaded, dict):
                     doc = loaded
             elif self.example_path.is_file():
                 with open(self.example_path, "r", encoding="utf-8") as f:
-                    loaded = self._yaml.load(f)
+                    loaded = self._new_yaml().load(f)
                 if isinstance(loaded, dict):
                     doc = loaded
 

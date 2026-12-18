@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import platform
+import re
 import runpy
 import signal
 import subprocess
@@ -28,7 +29,7 @@ from typing import Any
 
 import psutil
 
-from plugins.headless_server import EXIT_ERROR, EXIT_OK, EXIT_STOPPED, PLUGIN_VERSION
+from plugins.headless_server import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL, EXIT_STOPPED, PLUGIN_VERSION
 from plugins.headless_server.cloud_bridge import CloudBrowserBridge
 from plugins.headless_server.hooks import (
     detect_system_browser_path,
@@ -44,6 +45,48 @@ logger = logging.getLogger("headless_server.runtime")
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ERROR_MARKER_RE = re.compile(r"\|\s*ERROR\s*\|\s*(.+)$")
+_LEVEL_MARKER_RE = re.compile(r"\|\s*(?:WARNING|WARN|INFO|DEBUG|CRITICAL)\s*\|\s*(.+)$")
+_GENERIC_PARTIAL_WRAPPERS = frozenset({"日常准备未完成"})
+
+
+def _summarize_partial_warnings(tail_errors: collections.deque[str] | list[str], *, task_name: str = "") -> str:
+    """Build a concise warning summary from worker tail error lines.
+
+    Extracts messages after ``| ERROR |`` when present, deduplicates them, and places
+    specific inner sub-step errors ahead of generic wrapper messages (e.g. ``日常准备未完成``).
+    """
+    error_msgs: list[str] = []
+    fallback_msgs: list[str] = []
+    for raw in tail_errors:
+        clean = _ANSI_ESCAPE_RE.sub("", raw or "").strip()
+        if not clean:
+            continue
+        m_err = _ERROR_MARKER_RE.search(clean)
+        if m_err:
+            msg = m_err.group(1).strip()
+            if msg and msg not in error_msgs:
+                error_msgs.append(msg)
+            continue
+        m_lvl = _LEVEL_MARKER_RE.search(clean)
+        msg = m_lvl.group(1).strip() if m_lvl else clean
+        if msg and msg not in fallback_msgs:
+            fallback_msgs.append(msg)
+
+    msgs = error_msgs or fallback_msgs
+    if not msgs:
+        return f"任务 {task_name} 部分步骤未完成" if task_name else "部分步骤未完成"
+
+    specific = [m for m in msgs if m not in _GENERIC_PARTIAL_WRAPPERS]
+    wrappers = [m for m in msgs if m in _GENERIC_PARTIAL_WRAPPERS]
+    ordered = (specific[-3:] + wrappers) if specific else wrappers
+    summary = "；".join(ordered)
+    if len(summary) > 300:
+        summary = summary[:297] + "..."
+    return summary
 
 
 class LogRingBufferHandler(logging.Handler):
@@ -179,6 +222,9 @@ class HeadlessRuntime:
             "last_exit_code": None,
             "last_error": "",
             "error": "",
+            "last_warning": "",
+            "warning": "",
+            "last_result": "",
         }
 
     def get_m7a_version(self) -> str:
@@ -374,6 +420,9 @@ class HeadlessRuntime:
                     "last_exit_code": None,
                     "last_error": "",
                     "error": "",
+                    "last_warning": "",
+                    "warning": "",
+                    "last_result": "",
                 }
             )
 
@@ -475,6 +524,9 @@ class HeadlessRuntime:
     ) -> None:
         final_rc = EXIT_OK
         final_error = ""
+        final_warning = ""
+        final_result = "completed"
+        warnings_accum: list[str] = []
         control_file = self._control_file or (self.logs_dir / f".control_{run_id}.json")
         preview_file = self._preview_file or (self.logs_dir / f".preview_{run_id}.jpg")
 
@@ -486,6 +538,8 @@ class HeadlessRuntime:
             for idx, (kind, name) in enumerate(units):
                 if self._stop_requested.is_set() or self.exit_event.is_set():
                     final_rc = EXIT_STOPPED
+                    final_error = "任务已被停止"
+                    final_result = "stopped"
                     break
 
                 is_last = idx == len(units) - 1
@@ -567,23 +621,65 @@ class HeadlessRuntime:
                     self._active_proc = None
                     self._task_state["pid"] = None
 
-                self.log_buffer.append_raw(
-                    f"[headless_server] 任务 {name} 结束 (exit_code={rc})",
-                    level="INFO" if rc == 0 else ("WARNING" if rc == EXIT_STOPPED else "ERROR"),
-                    logger_name="headless_server.worker",
-                )
-
-                if rc != 0:
+                if rc == EXIT_OK:
+                    self.log_buffer.append_raw(
+                        f"[headless_server] 任务 {name} 结束 (exit_code={rc})",
+                        level="INFO",
+                        logger_name="headless_server.worker",
+                    )
+                    logger.info("Worker finished: task=%s run_id=%s exit_code=%d", name, run_id, rc)
+                    if final_result != "completed_with_warnings":
+                        final_result = "completed"
+                elif rc == EXIT_STOPPED or self._stop_requested.is_set():
+                    self.log_buffer.append_raw(
+                        f"[headless_server] 任务 {name} 结束 (exit_code={rc})",
+                        level="WARNING",
+                        logger_name="headless_server.worker",
+                    )
+                    logger.warning("Worker stopped: task=%s run_id=%s exit_code=%d", name, run_id, rc)
+                    final_rc = EXIT_STOPPED if rc == EXIT_PARTIAL else rc
+                    final_error = "任务已被停止"
+                    final_result = "stopped"
+                    break
+                elif rc == EXIT_PARTIAL:
+                    step_warning = _summarize_partial_warnings(tail_errors, task_name=name)
+                    if step_warning and step_warning not in warnings_accum:
+                        warnings_accum.append(step_warning)
+                    final_warning = "；".join(warnings_accum)
+                    final_result = "completed_with_warnings"
+                    self.log_buffer.append_raw(
+                        f"[headless_server] 任务 {name} 结束（存在非致命步骤警告: {step_warning}）",
+                        level="WARNING",
+                        logger_name="headless_server.worker",
+                    )
+                    logger.warning(
+                        "Worker finished with non-fatal step warnings: task=%s run_id=%s warning=%s",
+                        name,
+                        run_id,
+                        step_warning,
+                    )
+                else:
+                    self.log_buffer.append_raw(
+                        f"[headless_server] 任务 {name} 结束 (exit_code={rc})",
+                        level="ERROR",
+                        logger_name="headless_server.worker",
+                    )
+                    logger.error(
+                        "Worker failed: task=%s run_id=%s exit_code=%d last_error=%s",
+                        name,
+                        run_id,
+                        rc,
+                        tail_errors[-1] if tail_errors else "",
+                    )
                     final_rc = rc
-                    if rc == EXIT_STOPPED or self._stop_requested.is_set():
-                        final_error = "任务已被停止"
-                    else:
-                        final_error = tail_errors[-1] if tail_errors else f"任务 {name} 执行失败 (exit_code={rc})"
+                    final_error = tail_errors[-1] if tail_errors else f"任务 {name} 执行失败 (exit_code={rc})"
+                    final_result = "failed"
                     break
         except Exception as exc:
             logger.exception("Worker orchestration error")
             final_rc = EXIT_ERROR
             final_error = str(exc)
+            final_result = "failed"
         finally:
             for cleanup in (control_file, Path(str(control_file) + ".state"), preview_file):
                 try:
@@ -605,6 +701,9 @@ class HeadlessRuntime:
                         "last_exit_code": final_rc,
                         "last_error": final_error,
                         "error": final_error,
+                        "last_warning": final_warning,
+                        "warning": final_warning,
+                        "last_result": final_result,
                     }
                 )
 
@@ -767,11 +866,18 @@ class HeadlessRuntime:
             code = exc.code
             if code is None:
                 exit_code = EXIT_OK
+            elif isinstance(code, bool):
+                exit_code = EXIT_ERROR if code else EXIT_OK
             elif isinstance(code, int):
                 exit_code = code
             else:
                 logger.error("Worker exited with message: %s", code)
                 exit_code = EXIT_ERROR
+            if exit_code == EXIT_ERROR and type(code) is int:
+                mod_runs = sys.modules.get("utils.runs")
+                sess = getattr(mod_runs, "_current_session", None)
+                if bool((getattr(sess, "record", None) or {}).get("steps_finished")):
+                    exit_code = EXIT_PARTIAL
         except Exception:
             logger.exception("Unhandled worker exception")
             exit_code = EXIT_ERROR

@@ -1388,5 +1388,230 @@ class TestCloudQuotaAndZeroPlaytime(unittest.TestCase):
         self.assertEqual(final_st["cloud_quota"]["remaining_minutes"], 0)
 
 
+class TestTaskCatalogSchemaAndI18n(unittest.TestCase):
+    WHITELISTED_TASKS = (
+        "main",
+        "routine",
+        "daily",
+        "power",
+        "universe",
+        "divergent",
+        "currencywars",
+        "unknowable",
+        "forgottenhall",
+        "purefiction",
+        "apocalyptic",
+    )
+
+    FORBIDDEN_STATE_OR_DESKTOP_KEYS = {
+        "scheduled_tasks",
+        "last_run_timestamp",
+        "overview_daily_activity",
+        "overview_power",
+        "weekly_divergent_timestamp",
+        "currencywars_timestamp",
+        "universe_timestamp",
+        "forgottenhall_timestamp",
+        "purefiction_timestamp",
+        "apocalyptic_timestamp",
+        "unknowable_done_at",
+        "divergent_universe_daily_completed_count",
+        "divergent_universe_daily_completed_timestamp",
+        "divergent_universe_weekly_completed_count",
+        "divergent_universe_weekly_completed_timestamp",
+        "asset_lc3_star_superimpose_enable",
+    }
+
+    def setUp(self):
+        from plugins.headless_server.task_catalog import M7aTaskCatalog
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.catalog = M7aTaskCatalog(REPO_ROOT, Path(self._tmp.name))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_all_whitelisted_tasks_chinese_schema_no_state_leaks_no_object_options(self):
+        import re
+
+        zh_re = re.compile(r"[\u4e00-\u9fff]")
+        listed = {t["id"]: t for t in self.catalog.list_tasks()}
+
+        for tid in self.WHITELISTED_TASKS:
+            self.assertIn(tid, listed)
+            self.assertTrue(zh_re.search(listed[tid]["name"]), f"task {tid} name not Chinese: {listed[tid]['name']!r}")
+            self.assertTrue(
+                zh_re.search(listed[tid]["description"]),
+                f"task {tid} description not Chinese: {listed[tid]['description']!r}",
+            )
+
+            cfg = self.catalog.get_task_config(tid)
+            fields = cfg["fields"]
+            self.assertGreater(len(fields), 0, f"task {tid} unexpectedly has 0 fields")
+            self.assertEqual(
+                listed[tid]["config_count"],
+                len(fields),
+                f"task {tid} list_tasks config_count mismatch",
+            )
+
+            seen_keys: set[str] = set()
+            seen_labels: set[str] = set()
+            for f in fields:
+                key = f["key"]
+                self.assertNotIn(key, seen_keys, f"duplicate key {key} in {tid}")
+                seen_keys.add(key)
+                self.assertNotIn(
+                    key,
+                    self.FORBIDDEN_STATE_OR_DESKTOP_KEYS,
+                    f"forbidden state/desktop key {key} leaked into {tid}",
+                )
+
+                label = f["label"]
+                self.assertEqual(label, f["title"])
+                self.assertNotEqual(label, key, f"raw key label for {tid}.{key}")
+                self.assertTrue(zh_re.search(label), f"non-Chinese label for {tid}.{key}: {label!r}")
+                self.assertNotIn(label, seen_labels, f"duplicate ambiguous label {label!r} in {tid}")
+                seen_labels.add(label)
+
+                desc = f["description"]
+                self.assertTrue(zh_re.search(desc), f"missing/non-Chinese description for {tid}.{key}: {desc!r}")
+
+                if "options" in f:
+                    opts = f["options"]
+                    opt_labels = f.get("option_labels", {})
+                    self.assertIsInstance(opts, list)
+                    self.assertGreater(len(opts), 0)
+                    seen_opt_keys: set[tuple[bool, object]] = set()
+                    for opt in opts:
+                        self.assertNotIsInstance(opt, (dict, list), f"nested object option in {tid}.{key}: {opt!r}")
+                        dedup = (isinstance(opt, bool), opt)
+                        self.assertNotIn(dedup, seen_opt_keys, f"duplicate option {opt!r} in {tid}.{key}")
+                        seen_opt_keys.add(dedup)
+                        lkey = ("true" if opt else "false") if isinstance(opt, bool) else str(opt)
+                        self.assertIn(lkey, opt_labels, f"missing option_label for {tid}.{key}={opt!r}")
+                        self.assertTrue(
+                            zh_re.search(opt_labels[lkey]),
+                            f"non-Chinese option label for {tid}.{key}={opt!r}: {opt_labels[lkey]!r}",
+                        )
+                    if f["kind"] == "select" and f["value"] not in (None, ""):
+                        self.assertTrue(
+                            any(isinstance(o, bool) == isinstance(f["value"], bool) and o == f["value"] for o in opts),
+                            f"current value {f['value']!r} not in options for {tid}.{key}",
+                        )
+
+    def test_task_isolation_and_field_kinds(self):
+        # unknowable must map to unknowable_* fields, NOT universe_*
+        unk_keys = [f["key"] for f in self.catalog.get_task_config("unknowable")["fields"]]
+        self.assertTrue(all(k.startswith("unknowable_") for k in unk_keys), unk_keys)
+        self.assertIn("unknowable_mode", unk_keys)
+        self.assertIn("unknowable_tendency", unk_keys)
+
+        # divergent vs universe separation
+        div_fields = {f["key"]: f for f in self.catalog.get_task_config("divergent")["fields"]}
+        self.assertNotIn("universe_enable", div_fields)
+        self.assertEqual(div_fields["weekly_divergent_type"]["kind"], "select")
+        self.assertEqual(div_fields["weekly_divergent_level"]["kind"], "select")
+        self.assertEqual(div_fields["weekly_divergent_level"]["option_labels"]["6"], "难度 Ⅹ（星阶模式）")
+        self.assertEqual(div_fields["divergent_station_priority"]["kind"], "json")
+        self.assertEqual(div_fields["divergent_station_disabled"]["kind"], "multi_selection")
+        self.assertEqual(len(div_fields["divergent_station_disabled"]["options"]), 9)
+
+        uni_fields = {f["key"]: f for f in self.catalog.get_task_config("universe")["fields"]}
+        self.assertNotIn("weekly_divergent_enable", uni_fields)
+        self.assertEqual(uni_fields["universe_category"]["kind"], "select")
+        self.assertEqual(uni_fields["universe_frequency"]["kind"], "select")
+        self.assertEqual(uni_fields["universe_operation_mode"]["kind"], "select")
+        self.assertEqual(uni_fields["universe_fate"]["kind"], "select")
+
+        # Challenge tasks must each expose ONLY their own 6 fields with kind=json for level/teams
+        for prefix in ("forgottenhall", "purefiction", "apocalyptic"):
+            c_fields = {f["key"]: f for f in self.catalog.get_task_config(prefix)["fields"]}
+            self.assertEqual(len(c_fields), 6)
+            self.assertTrue(all(k.startswith(f"{prefix}_") for k in c_fields), list(c_fields))
+            self.assertEqual(c_fields[f"{prefix}_level"]["kind"], "json")
+            self.assertEqual(c_fields[f"{prefix}_team1"]["kind"], "json")
+
+        # Power structured lists & dicts must use kind=json even when default is []
+        pwr_fields = {f["key"]: f for f in self.catalog.get_task_config("power")["fields"]}
+        for jk in ("power_plan", "instance_teams", "instance_names", "instance_names_challenge_count", "borrow_friends"):
+            self.assertEqual(pwr_fields[jk]["kind"], "json", f"power.{jk} must be json")
+        self.assertEqual(pwr_fields["instance_type"]["kind"], "select")
+        self.assertEqual(pwr_fields["build_target_scheme"]["kind"], "select")
+        self.assertEqual(pwr_fields["instance_team_number"]["kind"], "select")
+        self.assertEqual(pwr_fields["instance_team_number"]["option_labels"]["6"], "6 号队")
+        self.assertEqual(pwr_fields["borrow_scroll_times"]["minimum"], 1)
+        self.assertEqual(pwr_fields["borrow_scroll_times"]["maximum"], 10)
+
+        # Currency wars enums must all be Chinese selects
+        cw_fields = {f["key"]: f for f in self.catalog.get_task_config("currencywars")["fields"]}
+        for sk in (
+            "currencywars_type",
+            "currencywars_rank_difficulty",
+            "currencywars_strategy",
+            "currencywars_investment_priority",
+            "currencywars_unfinished_match",
+        ):
+            self.assertEqual(cw_fields[sk]["kind"], "select", f"currencywars.{sk} must be select")
+
+    def test_update_and_reset_task_config_roundtrip_preserves_yaml_types(self):
+        # 1. Nested dicts, list-of-lists, list-of-dicts, stringified JSON, scalar coercion
+        updated = self.catalog.update_task_config(
+            "power",
+            {
+                "instance_type": "侵蚀隧洞",
+                "instance_team_number": 4,
+                "power_plan": '[["拟造花萼（金）", "回忆之蕾", 6]]',
+                "instance_teams": [{"instance_name": "睿治之径", "team_number": 2}],
+                "instance_names": {"侵蚀隧洞": "幽冥之径"},
+            },
+        )
+        vals = updated["values"]
+        self.assertEqual(vals["instance_type"], "侵蚀隧洞")
+        self.assertEqual(vals["instance_team_number"], "4")
+        self.assertIs(type(vals["instance_team_number"]), str)
+        self.assertEqual(vals["power_plan"], [["拟造花萼（金）", "回忆之蕾", 6]])
+        self.assertEqual(vals["instance_teams"], [{"instance_name": "睿治之径", "team_number": 2}])
+        self.assertEqual(vals["instance_names"]["侵蚀隧洞"], "幽冥之径")
+        self.assertEqual(vals["instance_names"]["历战余响"], "毁灭的开端")
+
+        # Re-reading must not introduce duplicate options for quoted YAML strings
+        pwr_fields = {f["key"]: f for f in self.catalog.get_task_config("power")["fields"]}
+        self.assertEqual(len(pwr_fields["instance_team_number"]["options"]), 12)
+        self.assertEqual(pwr_fields["instance_team_number"]["option_labels"]["4"], "4 号队")
+
+        # 2. Challenge integer-list coercion protects against legacy comma-split string lists
+        fh = self.catalog.update_task_config(
+            "forgottenhall",
+            {
+                "forgottenhall_enable": True,
+                "forgottenhall_level": ["9", "12"],
+                "forgottenhall_team1": [["Asta", -1], ["Huohuo", 1]],
+            },
+        )
+        self.assertTrue(fh["values"]["forgottenhall_enable"])
+        self.assertEqual(fh["values"]["forgottenhall_level"], [9, 12])
+        self.assertTrue(all(type(x) is int for x in fh["values"]["forgottenhall_level"]))
+
+        # 3. Divergent multi-selection & integer select
+        div = self.catalog.update_task_config(
+            "divergent",
+            {
+                "weekly_divergent_type": "normal",
+                "weekly_divergent_level": "6",
+                "divergent_station_disabled": ["战斗", "异常"],
+            },
+        )
+        self.assertEqual(div["values"]["weekly_divergent_type"], "normal")
+        self.assertEqual(div["values"]["weekly_divergent_level"], 6)
+        self.assertIs(type(div["values"]["weekly_divergent_level"]), int)
+        self.assertEqual(div["values"]["divergent_station_disabled"], ["战斗", "异常"])
+
+        # 4. Reset restores defaults cleanly
+        reset = self.catalog.reset_task_config("divergent")
+        self.assertEqual(reset["values"]["weekly_divergent_type"], "cycle")
+        self.assertEqual(reset["values"]["weekly_divergent_level"], 5)
+        self.assertEqual(reset["values"]["divergent_station_disabled"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

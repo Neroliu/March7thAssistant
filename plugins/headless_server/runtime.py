@@ -29,18 +29,63 @@ from typing import Any
 
 import psutil
 
-from plugins.headless_server import EXIT_ERROR, EXIT_OK, EXIT_PARTIAL, EXIT_STOPPED, PLUGIN_VERSION
-from plugins.headless_server.cloud_bridge import CloudBrowserBridge
+from plugins.headless_server import (
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_PARTIAL,
+    EXIT_STOPPED,
+    EXIT_ZERO_DURATION,
+    PLUGIN_VERSION,
+)
+from plugins.headless_server.cloud_bridge import (
+    NO_PLAYTIME_ERROR_MESSAGE,
+    CloudBrowserBridge,
+    make_exhausted_cloud_quota,
+)
 from plugins.headless_server.hooks import (
     detect_system_browser_path,
     detect_system_driver_path,
     install_cloud_hooks,
     install_no_notify_hook,
+    is_zero_duration_triggered,
+    read_quota_file,
+    reset_zero_duration_flag,
+    write_quota_file,
 )
 from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
 from plugins.headless_server.task_catalog import M7aTaskCatalog
 
 logger = logging.getLogger("headless_server.runtime")
+
+_ZERO_DURATION_REASONS = frozenset(
+    {
+        "cloud_game_paid_time_exhausted",
+        "cloud_game_zero_duration",
+        "cloud_time_exhausted",
+        "no_playtime",
+        "zero_duration",
+    }
+)
+_ZERO_DURATION_ERROR_HINTS = (
+    "剩余时长为 0",
+    "剩余时长为0",
+    "无畅玩卡且可用游戏时长为 0",
+    "可用游戏时长为 0",
+    "付费时长已耗尽",
+    "星云币时长不足",
+    "无法消耗免费时长",
+    "免费时长已用完且无付费时长",
+)
+
+
+def _session_indicates_zero_duration(record: dict[str, Any] | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    reason = str(record.get("reason") or "").strip().lower()
+    if reason in _ZERO_DURATION_REASONS:
+        return True
+    err = str(record.get("error") or "")
+    return any(hint in err for hint in _ZERO_DURATION_ERROR_HINTS)
 
 
 def _utc_now_iso() -> str:
@@ -206,6 +251,7 @@ class HeadlessRuntime:
         self._stop_requested = threading.Event()
         self._control_file: Path | None = None
         self._preview_file: Path | None = None
+        self._quota_file: Path | None = None
         self._task_state: dict[str, Any] = {
             "running": False,
             "paused": False,
@@ -225,6 +271,7 @@ class HeadlessRuntime:
             "last_warning": "",
             "warning": "",
             "last_result": "",
+            "cloud_quota": None,
         }
 
     def get_m7a_version(self) -> str:
@@ -248,6 +295,9 @@ class HeadlessRuntime:
         if task_running and not self.cloud.has_dedicated_login_cdp():
             st = self.cloud.get_status(live=False)
             st["worker_active"] = True
+            worker_quota = self.get_task_status().get("cloud_quota")
+            if isinstance(worker_quota, dict) and worker_quota.get("checked"):
+                st["cloud_quota"] = worker_quota
             return st
         st = self.cloud.get_status(live=live)
         st["worker_active"] = task_running
@@ -322,6 +372,11 @@ class HeadlessRuntime:
                         st["paused"] = cstate in ("pausing", "paused")
                     except Exception:
                         pass
+            if st["running"] and self._quota_file is not None:
+                live_quota = read_quota_file(self._quota_file)
+                if isinstance(live_quota, dict):
+                    self._task_state["cloud_quota"] = live_quota
+                    st["cloud_quota"] = live_quota
             st["cdp_mode"] = self.cloud.is_cdp_mode()
             return st
 
@@ -403,6 +458,7 @@ class HeadlessRuntime:
             self._stop_requested.clear()
             self._control_file = self.logs_dir / f".control_{run_id}.json"
             self._preview_file = self.logs_dir / f".preview_{run_id}.jpg"
+            self._quota_file = self.logs_dir / f".quota_{run_id}.json"
             self._task_state.update(
                 {
                     "running": True,
@@ -423,6 +479,7 @@ class HeadlessRuntime:
                     "last_warning": "",
                     "warning": "",
                     "last_result": "",
+                    "cloud_quota": None,
                 }
             )
 
@@ -455,7 +512,13 @@ class HeadlessRuntime:
                 "account_tag": eff_tag,
             }
 
-    def _build_worker_env(self, *, account_tag: str, control_file: Path) -> dict[str, str]:
+    def _build_worker_env(
+        self,
+        *,
+        account_tag: str,
+        control_file: Path,
+        quota_file: Path | None = None,
+    ) -> dict[str, str]:
         cloud_cfg = self.settings_store.get().get("cloud") or {}
         env = dict(os.environ)
         env.update(
@@ -476,6 +539,8 @@ class HeadlessRuntime:
                 "MARCH7TH_CONTROL_FILE": str(control_file),
             }
         )
+        if quota_file is not None:
+            env["M7A_QUOTA_FILE"] = str(quota_file)
         if cloud_cfg.get("use_paid_time") is not None:
             env["MARCH7TH_CLOUD_GAME_USE_PAID_TIME"] = "true" if cloud_cfg.get("use_paid_time") else "false"
         cdp_url = self.cloud._cdp_url()
@@ -526,9 +591,11 @@ class HeadlessRuntime:
         final_error = ""
         final_warning = ""
         final_result = "completed"
+        last_quota: dict[str, Any] | None = None
         warnings_accum: list[str] = []
         control_file = self._control_file or (self.logs_dir / f".control_{run_id}.json")
         preview_file = self._preview_file or (self.logs_dir / f".preview_{run_id}.jpg")
+        quota_file = self._quota_file or (self.logs_dir / f".quota_{run_id}.json")
 
         units: list[tuple[str, str]] = (
             [("workflow", workflow_name)] if workflow_name else [("task", t) for t in (tasks or ["main"])]
@@ -570,6 +637,8 @@ class HeadlessRuntime:
                     account_tag,
                     "--preview-file",
                     str(preview_file),
+                    "--quota-file",
+                    str(quota_file),
                 ]
                 if kind == "workflow":
                     cmd.extend(["--workflow-name", name])
@@ -582,7 +651,11 @@ class HeadlessRuntime:
                 if not notify:
                     cmd.append("--no-notify")
 
-                env = self._build_worker_env(account_tag=account_tag, control_file=control_file)
+                env = self._build_worker_env(
+                    account_tag=account_tag,
+                    control_file=control_file,
+                    quota_file=quota_file,
+                )
                 self.log_buffer.append_raw(
                     f"[headless_server] 启动隔离任务进程: {name} (account={account_tag}, run_id={run_id})",
                     level="INFO",
@@ -617,9 +690,14 @@ class HeadlessRuntime:
                             tail_errors.append(clean)
 
                 rc = proc.wait()
+                observed_quota = read_quota_file(quota_file)
+                if isinstance(observed_quota, dict):
+                    last_quota = observed_quota
                 with self._task_lock:
                     self._active_proc = None
                     self._task_state["pid"] = None
+                    if last_quota is not None:
+                        self._task_state["cloud_quota"] = last_quota
 
                 if rc == EXIT_OK:
                     self.log_buffer.append_raw(
@@ -640,6 +718,29 @@ class HeadlessRuntime:
                     final_rc = EXIT_STOPPED if rc == EXIT_PARTIAL else rc
                     final_error = "任务已被停止"
                     final_result = "stopped"
+                    break
+                elif rc == EXIT_ZERO_DURATION:
+                    final_rc = EXIT_ZERO_DURATION
+                    final_error = NO_PLAYTIME_ERROR_MESSAGE
+                    final_result = "no_playtime"
+                    if last_quota is None:
+                        last_quota = make_exhausted_cloud_quota(NO_PLAYTIME_ERROR_MESSAGE)
+                    elif last_quota.get("exhausted") is not True:
+                        last_quota = {
+                            **last_quota,
+                            "checked": True,
+                            "has_pass": False,
+                            "remaining_minutes": 0,
+                            "remaining_text": "0分钟",
+                            "can_play": False,
+                            "exhausted": True,
+                        }
+                    self.log_buffer.append_raw(
+                        f"[headless_server] 任务 {name} 提前停止：{NO_PLAYTIME_ERROR_MESSAGE}",
+                        level="WARNING",
+                        logger_name="headless_server.worker",
+                    )
+                    logger.warning("Worker aborted (no playtime): task=%s run_id=%s exit_code=%d", name, run_id, rc)
                     break
                 elif rc == EXIT_PARTIAL:
                     step_warning = _summarize_partial_warnings(tail_errors, task_name=name)
@@ -681,7 +782,11 @@ class HeadlessRuntime:
             final_error = str(exc)
             final_result = "failed"
         finally:
-            for cleanup in (control_file, Path(str(control_file) + ".state"), preview_file):
+            if last_quota is None:
+                final_q = read_quota_file(quota_file)
+                if isinstance(final_q, dict):
+                    last_quota = final_q
+            for cleanup in (control_file, Path(str(control_file) + ".state"), preview_file, quota_file):
                 try:
                     if cleanup.exists():
                         cleanup.unlink()
@@ -691,6 +796,7 @@ class HeadlessRuntime:
                 self._active_proc = None
                 self._control_file = None
                 self._preview_file = None
+                self._quota_file = None
                 self._task_state.update(
                     {
                         "running": False,
@@ -704,6 +810,7 @@ class HeadlessRuntime:
                         "last_warning": final_warning,
                         "warning": final_warning,
                         "last_result": final_result,
+                        "cloud_quota": last_quota,
                     }
                 )
 
@@ -806,11 +913,13 @@ class HeadlessRuntime:
         exit_browser_after: bool = True,
         notify: bool = True,
         preview_file: str | None = None,
+        quota_file: str | None = None,
     ) -> int:
         """Execute a task/workflow inside the current worker process using upstream main.py."""
         cloud_cfg = self.settings_store.get().get("cloud") or {}
         eff_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
         cdp_url = self.cloud._cdp_url()
+        eff_quota_file = (quota_file or os.environ.get("M7A_QUOTA_FILE") or "").strip()
 
         os.environ["M7A_DATA_DIR"] = str(self.data_dir)
         os.environ["MARCH7TH_DOCKER_STARTED"] = "true"
@@ -822,7 +931,10 @@ class HeadlessRuntime:
         os.environ["MARCH7TH_BROWSER_TYPE"] = "chromium"
         os.environ["M7A_CDP_URL"] = cdp_url
         os.environ["CGM_BROWSER_CDP_URL"] = cdp_url
+        if eff_quota_file:
+            os.environ["M7A_QUOTA_FILE"] = eff_quota_file
 
+        reset_zero_duration_flag()
         # Install zero-invasion CloudGameController hooks BEFORE importing module.game or main.py
         install_cloud_hooks(
             cdp_url=cdp_url,
@@ -832,6 +944,7 @@ class HeadlessRuntime:
             driver_path=str(cloud_cfg.get("driver_path") or ""),
             cloud_url=str(cloud_cfg.get("url") or "https://sr.mihoyo.com/cloud"),
             headless=bool(cloud_cfg.get("headless", True)),
+            quota_file=eff_quota_file,
         )
         if not notify:
             install_no_notify_hook()
@@ -857,11 +970,20 @@ class HeadlessRuntime:
             task_id = self.task_catalog.resolve_task_id((tasks or ["main"])[0])
             argv.insert(1, task_id)
 
+        from module.game.cloud_errors import CloudGamePaidTimeExhaustedError, CloudGameZeroDurationError
+
         old_argv = list(sys.argv)
         exit_code = EXIT_OK
         try:
             sys.argv = argv
             runpy.run_path(str(self.repo_root / "main.py"), run_name="__main__")
+        except (CloudGamePaidTimeExhaustedError, CloudGameZeroDurationError) as exc:
+            logger.warning("Worker stopped due to zero cloud playtime: %s", exc)
+            if eff_quota_file:
+                existing_q = read_quota_file(eff_quota_file)
+                if not (isinstance(existing_q, dict) and existing_q.get("exhausted") is True):
+                    write_quota_file(eff_quota_file, make_exhausted_cloud_quota(str(exc) or NO_PLAYTIME_ERROR_MESSAGE))
+            exit_code = EXIT_ZERO_DURATION
         except SystemExit as exc:
             code = exc.code
             if code is None:
@@ -873,10 +995,23 @@ class HeadlessRuntime:
             else:
                 logger.error("Worker exited with message: %s", code)
                 exit_code = EXIT_ERROR
-            if exit_code == EXIT_ERROR and type(code) is int:
+            if exit_code != EXIT_OK and exit_code != EXIT_ZERO_DURATION:
                 mod_runs = sys.modules.get("utils.runs")
                 sess = getattr(mod_runs, "_current_session", None)
-                if bool((getattr(sess, "record", None) or {}).get("steps_finished")):
+                rec = getattr(sess, "record", None) or {}
+                persisted_q = read_quota_file(eff_quota_file) if eff_quota_file else None
+                if (
+                    is_zero_duration_triggered()
+                    or (isinstance(persisted_q, dict) and persisted_q.get("exhausted") is True)
+                    or _session_indicates_zero_duration(rec)
+                ):
+                    if eff_quota_file and not (isinstance(persisted_q, dict) and persisted_q.get("exhausted") is True):
+                        write_quota_file(
+                            eff_quota_file,
+                            make_exhausted_cloud_quota(str(rec.get("error") or NO_PLAYTIME_ERROR_MESSAGE)),
+                        )
+                    exit_code = EXIT_ZERO_DURATION
+                elif exit_code == EXIT_ERROR and type(code) is int and bool(rec.get("steps_finished")):
                     exit_code = EXIT_PARTIAL
         except Exception:
             logger.exception("Unhandled worker exception")

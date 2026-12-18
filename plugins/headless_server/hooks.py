@@ -12,6 +12,7 @@ Enables:
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 import os
 import shutil
@@ -34,7 +35,46 @@ _HOOK_LOCK_STATE: dict[str, Any] = {
     "config": {},
     "notify_installed": False,
     "notify_originals": {},
+    "zero_duration_triggered": False,
 }
+
+
+def write_quota_file(quota_file: str | Path | None, quota: dict[str, Any]) -> bool:
+    """Atomically persist a cloud_quota dict to the sidecar JSON file."""
+    if not quota_file or not isinstance(quota, dict):
+        return False
+    try:
+        target = Path(quota_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(quota, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+    except OSError as exc:
+        logger.debug("write_quota_file(%s) failed: %s", quota_file, exc)
+        return False
+
+
+def read_quota_file(quota_file: str | Path | None) -> dict[str, Any] | None:
+    """Read a cloud_quota dict from the sidecar JSON file if present and valid."""
+    if not quota_file:
+        return None
+    try:
+        p = Path(quota_file)
+        if not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def is_zero_duration_triggered() -> bool:
+    return bool(_HOOK_LOCK_STATE.get("zero_duration_triggered", False))
+
+
+def reset_zero_duration_flag() -> None:
+    _HOOK_LOCK_STATE["zero_duration_triggered"] = False
 
 
 def parse_cdp_debugger_address(cdp_url: str) -> str:
@@ -244,6 +284,7 @@ def install_cloud_hooks(
     driver_path: str = "",
     cloud_url: str = "",
     headless: bool = True,
+    quota_file: str = "",
 ) -> dict[str, Any]:
     """Patch CloudGameController in memory without modifying upstream module/game/cloud.py."""
     from module.game.cloud import CloudGameController
@@ -261,7 +302,9 @@ def install_cloud_hooks(
     eff_browser = detect_system_browser_path(browser_path)
     eff_driver = detect_system_driver_path(driver_path)
     eff_cloud_url = (cloud_url or os.environ.get("M7A_CLOUD_URL") or CloudGameController.GAME_URL).strip()
+    eff_quota_file = (quota_file or os.environ.get("M7A_QUOTA_FILE") or "").strip()
 
+    _HOOK_LOCK_STATE["zero_duration_triggered"] = False
     _HOOK_LOCK_STATE["config"] = {
         "cdp_url": eff_cdp,
         "debugger_address": parse_cdp_debugger_address(eff_cdp),
@@ -271,6 +314,7 @@ def install_cloud_hooks(
         "driver_path": eff_driver,
         "cloud_url": eff_cloud_url,
         "headless": bool(headless),
+        "quota_file": eff_quota_file,
     }
 
     if eff_cloud_url:
@@ -286,6 +330,8 @@ def install_cloud_hooks(
     orig_get_args = CloudGameController._get_browser_arguments
     orig_clean_at_exit = CloudGameController._clean_at_exit
     orig_release_attached = CloudGameController._release_attached_driver
+    orig_get_playtime = CloudGameController._get_remaining_playtime
+    orig_enter_cloud = CloudGameController.enter_cloud_game
 
     _HOOK_LOCK_STATE["originals"] = {
         "_prepare_browser_and_driver": orig_prepare,
@@ -295,6 +341,8 @@ def install_cloud_hooks(
         "_get_browser_arguments": orig_get_args,
         "_clean_at_exit": orig_clean_at_exit,
         "_release_attached_driver": orig_release_attached,
+        "_get_remaining_playtime": orig_get_playtime,
+        "enter_cloud_game": orig_enter_cloud,
     }
 
     def hooked_prepare(self, browser_type: str, integrated: bool) -> tuple[str, str]:
@@ -511,6 +559,81 @@ def install_cloud_hooks(
             return False
         return orig_close_all(self, *args, **kwargs)
 
+    def _probe_and_persist_quota(ctrl: Any) -> dict[str, Any] | None:
+        driver = getattr(ctrl, "driver", None)
+        if driver is None:
+            return None
+        from plugins.headless_server.cloud_bridge import probe_cloud_quota
+
+        quota, _ = probe_cloud_quota(driver)
+        if quota.get("checked"):
+            ctrl._last_cloud_quota = dict(quota)
+            q_file = _HOOK_LOCK_STATE["config"].get("quota_file") or os.environ.get("M7A_QUOTA_FILE") or ""
+            if q_file:
+                write_quota_file(q_file, quota)
+        return quota
+
+    def _abort_if_exhausted(ctrl: Any, quota: dict[str, Any] | None) -> None:
+        if not quota or quota.get("exhausted") is not True:
+            return
+        from module.game.cloud_errors import CloudGameZeroDurationError
+        from plugins.headless_server.cloud_bridge import NO_PLAYTIME_ERROR_MESSAGE
+
+        _HOOK_LOCK_STATE["zero_duration_triggered"] = True
+        q_file = _HOOK_LOCK_STATE["config"].get("quota_file") or os.environ.get("M7A_QUOTA_FILE") or ""
+        if q_file:
+            write_quota_file(q_file, quota)
+        if hasattr(ctrl, "log_error"):
+            ctrl.log_error(NO_PLAYTIME_ERROR_MESSAGE)
+        raise CloudGameZeroDurationError(NO_PLAYTIME_ERROR_MESSAGE)
+
+    def hooked_get_remaining_playtime(self) -> tuple[int | None, int | None]:
+        quota = _probe_and_persist_quota(self)
+        if quota and quota.get("checked"):
+            _abort_if_exhausted(self, quota)
+            paid = quota.get("paid_minutes")
+            free = quota.get("free_minutes")
+            # Active pass users can play even if free/paid wallet counters are 0;
+            # never let upstream raise CloudGameZeroDurationError on a valid pass!
+            if quota.get("has_pass") is True and (paid or 0) + (free or 0) == 0:
+                return None, None
+            if paid is not None or free is not None:
+                return paid, free
+        return orig_get_playtime(self)
+
+    def hooked_enter_cloud_game(self, *args: Any, **kwargs: Any):
+        from module.game.cloud_errors import CloudGameZeroDurationError
+        from plugins.headless_server.cloud_bridge import make_exhausted_cloud_quota
+
+        if getattr(self, "driver", None) is not None:
+            try:
+                entry_state = self._read_entry_state()
+            except Exception:
+                entry_state = None
+            if entry_state in ("signed_in_lobby", "lobby", "select_queue"):
+                quota = _probe_and_persist_quota(self)
+                _abort_if_exhausted(self, quota)
+
+        try:
+            return orig_enter_cloud(self, *args, **kwargs)
+        except CloudGameZeroDurationError as exc:
+            _HOOK_LOCK_STATE["zero_duration_triggered"] = True
+            q_file = _HOOK_LOCK_STATE["config"].get("quota_file") or os.environ.get("M7A_QUOTA_FILE") or ""
+            last_q = getattr(self, "_last_cloud_quota", None)
+            if isinstance(last_q, dict):
+                final_q = dict(last_q)
+                final_q["checked"] = True
+                final_q["has_pass"] = False
+                final_q["remaining_minutes"] = 0
+                final_q["remaining_text"] = "0分钟"
+                final_q["can_play"] = False
+                final_q["exhausted"] = True
+            else:
+                final_q = make_exhausted_cloud_quota(str(exc))
+            if q_file:
+                write_quota_file(q_file, final_q)
+            raise
+
     CloudGameController._prepare_browser_and_driver = hooked_prepare
     CloudGameController._connect_or_create_browser = hooked_connect
     CloudGameController.stop_game = hooked_stop
@@ -518,6 +641,8 @@ def install_cloud_hooks(
     CloudGameController._get_browser_arguments = hooked_get_args
     CloudGameController._clean_at_exit = hooked_clean_at_exit
     CloudGameController._release_attached_driver = hooked_release_attached_driver
+    CloudGameController._get_remaining_playtime = hooked_get_remaining_playtime
+    CloudGameController.enter_cloud_game = hooked_enter_cloud_game
 
     _HOOK_LOCK_STATE["installed"] = True
     logger.info(
@@ -570,6 +695,7 @@ def uninstall_no_notify_hook() -> None:
 def uninstall_cloud_hooks() -> None:
     """Restore original CloudGameController methods (useful for unit tests)."""
     uninstall_no_notify_hook()
+    _HOOK_LOCK_STATE["zero_duration_triggered"] = False
     if not _HOOK_LOCK_STATE["installed"]:
         return
     from module.game.cloud import CloudGameController

@@ -14,17 +14,30 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from plugins.headless_server import CloudBrowserUnavailableError, EXIT_ERROR, EXIT_OK, EXIT_PARTIAL
+from plugins.headless_server import (
+    CloudBrowserUnavailableError,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_PARTIAL,
+    EXIT_ZERO_DURATION,
+)
+from plugins.headless_server.cloud_bridge import (
+    NO_PLAYTIME_ERROR_MESSAGE,
+    parse_cloud_quota_from_text,
+)
 from plugins.headless_server.hooks import (
     install_cloud_hooks,
     install_no_notify_hook,
+    is_zero_duration_triggered,
     parse_cdp_debugger_address,
     probe_cdp_endpoint,
+    read_quota_file,
     resolve_account_profile_dir,
     uninstall_cloud_hooks,
     uninstall_no_notify_hook,
     url_matches_target,
     wrap_driver_with_io_lock,
+    write_quota_file,
 )
 from plugins.headless_server.runtime import HeadlessRuntime
 from plugins.headless_server.scheduler import DailyScheduler
@@ -1069,6 +1082,310 @@ class TestCloudBridgeMemoryLeakFixes(unittest.TestCase):
             self.assertIsNotNone(cropped_bytes)
             with Image.open(io.BytesIO(cropped_bytes)) as out_png:
                 self.assertEqual(out_png.size, (60, 40))
+
+
+class TestCloudQuotaAndZeroPlaytime(unittest.TestCase):
+    EXPECTED_KEYS = {
+        "supported",
+        "checked",
+        "has_pass",
+        "pass_name",
+        "pass_days_left",
+        "pass_expire_text",
+        "remaining_minutes",
+        "free_minutes",
+        "paid_minutes",
+        "remaining_text",
+        "can_play",
+        "exhausted",
+        "raw_summary",
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        self.runtime = HeadlessRuntime(
+            repo_root=REPO_ROOT,
+            data_dir=root / "userdata",
+            configs_dir=root / "configs",
+            logs_dir=root / "logs",
+        )
+        self.service = HeadlessApiService(self.runtime, access_token="quota-tok")
+
+    def tearDown(self):
+        self.runtime.shutdown()
+        self._tmp.cleanup()
+
+    def test_parse_cloud_quota_unified_schema_and_zero_false_positive(self):
+        # 1. Active pass + free/paid playtime
+        q1 = parse_cloud_quota_from_text("畅玩卡 剩余18天\n免费时长 120分钟\n星云币 5分钟")
+        self.assertEqual(set(q1.keys()), self.EXPECTED_KEYS)
+        self.assertTrue(q1["supported"])
+        self.assertTrue(q1["checked"])
+        self.assertTrue(q1["has_pass"])
+        self.assertEqual(q1["pass_name"], "畅玩卡")
+        self.assertEqual(q1["pass_days_left"], 18)
+        self.assertEqual(q1["pass_expire_text"], "剩余18天")
+        self.assertEqual(q1["free_minutes"], 120)
+        self.assertEqual(q1["paid_minutes"], 5)
+        self.assertEqual(q1["remaining_minutes"], 125)
+        self.assertEqual(q1["remaining_text"], "2小时5分钟")
+        self.assertTrue(q1["can_play"])
+        self.assertFalse(q1["exhausted"])
+
+        # 2. Active pass with 0 free & 0 paid MUST NOT be exhausted
+        q2 = parse_cloud_quota_from_text("畅玩卡 剩余7天\n免费时长 0分钟\n星云币 0分钟")
+        self.assertTrue(q2["has_pass"])
+        self.assertTrue(q2["can_play"])
+        self.assertFalse(q2["exhausted"])
+
+        # 3. No pass + 0 free + 0 paid => exhausted=True
+        q3 = parse_cloud_quota_from_text("畅玩卡 未开通\n免费时长 0分钟\n星云币时长 0分钟")
+        self.assertTrue(q3["checked"])
+        self.assertIs(q3["has_pass"], False)
+        self.assertEqual(q3["remaining_minutes"], 0)
+        self.assertEqual(q3["remaining_text"], "0分钟")
+        self.assertIs(q3["can_play"], False)
+        self.assertTrue(q3["exhausted"])
+
+        # 4. Rendered DOM wallet with 0/0 and no active pass => exhausted=True
+        q4 = parse_cloud_quota_from_text(
+            "欢迎来到云·星穹铁道",
+            {"paid_raw": "0", "free_raw": "0", "wallet_rendered": True},
+        )
+        self.assertTrue(q4["checked"])
+        self.assertIs(q4["has_pass"], False)
+        self.assertEqual(q4["remaining_minutes"], 0)
+        self.assertTrue(q4["exhausted"])
+
+        # 5. Unrendered / empty / partial text MUST NOT be exhausted (zero false positive!)
+        q_empty = parse_cloud_quota_from_text("")
+        self.assertFalse(q_empty["checked"])
+        self.assertFalse(q_empty["exhausted"])
+        self.assertIsNone(q_empty["has_pass"])
+
+        q_partial = parse_cloud_quota_from_text("畅玩卡 未开通\n免费时长 0分钟")
+        self.assertTrue(q_partial["checked"])
+        self.assertEqual(q_partial["free_minutes"], 0)
+        self.assertIsNone(q_partial["paid_minutes"])
+        self.assertIsNone(q_partial["remaining_minutes"])
+        self.assertFalse(q_partial["exhausted"])
+
+        # 6. Explicit zero-duration prompt => exhausted=True
+        q_dlg = parse_cloud_quota_from_text("", {"dialog_text": "温馨提示：星云币时长不足，无法消耗免费时长"})
+        self.assertTrue(q_dlg["checked"])
+        self.assertIs(q_dlg["can_play"], False)
+        self.assertTrue(q_dlg["exhausted"])
+
+    def test_status_and_login_status_expose_cloud_quota_and_enter_game_aborts_early(self):
+        fake_drv = mock.MagicMock()
+        fake_drv.current_url = "https://sr.mihoyo.com/cloud/#/home"
+        fake_drv.find_elements.return_value = []
+
+        def fake_exec(script, *args):
+            if "entryState" in script or "signed_in_lobby" in script:
+                return {"state": "signed_in_lobby", "logged_in": True}
+            if "wallet_rendered" in script:
+                return {
+                    "paid_raw": "0",
+                    "free_raw": "0",
+                    "pass_raw": "畅玩卡 未开通",
+                    "wallet_text": "畅玩卡 未开通 免费时长 0分钟 星云币 0分钟",
+                    "wallet_rendered": True,
+                    "dialog_text": "",
+                    "body_text": "畅玩卡 未开通 免费时长 0分钟 星云币 0分钟",
+                    "aid": "10001",
+                }
+            if "geetest_panel_box" in script:
+                return {"active": False, "box": None}
+            return {}
+
+        fake_drv.execute_script.side_effect = fake_exec
+        self.runtime.cloud._driver = fake_drv
+
+        auth = "Bearer quota-tok"
+        st1, body1 = self.service.handle_json("GET", "/api/cloudgame/status", auth_header=auth)
+        self.assertEqual(st1, 200)
+        q1 = body1["data"]["cloud_quota"]
+        self.assertTrue(q1["checked"])
+        self.assertTrue(q1["exhausted"])
+        self.assertEqual(q1["remaining_minutes"], 0)
+
+        st2, body2 = self.service.handle_json("GET", "/api/cloudgame/login/status", auth_header=auth)
+        self.assertEqual(st2, 200)
+        self.assertTrue(body2["data"]["cloud_quota"]["exhausted"])
+
+        # enter_game must immediately abort without clicking start button
+        enter_res = self.runtime.cloud.enter_game(timeout=5.0)
+        self.assertFalse(enter_res["ok"])
+        self.assertEqual(enter_res["result"], "no_playtime")
+        self.assertEqual(enter_res["message"], NO_PLAYTIME_ERROR_MESSAGE)
+        self.assertTrue(enter_res["cloud_quota"]["exhausted"])
+
+    def test_worker_hooks_probe_quota_file_and_abort_or_allow_pass(self):
+        from module.game.cloud import CloudGameController
+        from module.game.cloud_errors import CloudGameZeroDurationError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_file = Path(tmp) / "quota.json"
+            install_cloud_hooks(cdp_url="http://127.0.0.1:9222", quota_file=str(q_file))
+            try:
+                ctrl = object.__new__(CloudGameController)
+                ctrl.logger = mock.MagicMock()
+                ctrl._read_entry_state = mock.MagicMock(return_value="signed_in_lobby")
+
+                # Case A: active pass with 0/0 minutes -> writes quota_file and returns (None, None)
+                pass_drv = mock.MagicMock()
+                pass_drv.execute_script.return_value = {
+                    "paid_raw": "0",
+                    "free_raw": "0",
+                    "pass_raw": "畅玩卡 剩余18天",
+                    "wallet_text": "畅玩卡 剩余18天 免费时长 0分钟 星云币 0分钟",
+                    "wallet_rendered": True,
+                    "dialog_text": "",
+                    "body_text": "",
+                    "aid": "10001",
+                }
+                ctrl.driver = pass_drv
+                self.assertEqual(ctrl._get_remaining_playtime(), (None, None))
+                written = read_quota_file(q_file)
+                self.assertIsNotNone(written)
+                self.assertTrue(written["has_pass"])
+                self.assertEqual(written["pass_days_left"], 18)
+                self.assertFalse(written["exhausted"])
+                self.assertFalse(is_zero_duration_triggered())
+
+                # Case B: no pass + 0/0 -> writes exhausted quota_file and raises CloudGameZeroDurationError
+                zero_drv = mock.MagicMock()
+                zero_drv.execute_script.return_value = {
+                    "paid_raw": "0",
+                    "free_raw": "0",
+                    "pass_raw": "畅玩卡 未开通",
+                    "wallet_text": "畅玩卡 未开通 免费时长 0分钟 星云币 0分钟",
+                    "wallet_rendered": True,
+                    "dialog_text": "",
+                    "body_text": "",
+                    "aid": "10001",
+                }
+                ctrl.driver = zero_drv
+                with self.assertRaises(CloudGameZeroDurationError):
+                    ctrl.enter_cloud_game()
+                self.assertTrue(is_zero_duration_triggered())
+                written2 = read_quota_file(q_file)
+                self.assertIsNotNone(written2)
+                self.assertTrue(written2["exhausted"])
+            finally:
+                uninstall_cloud_hooks()
+
+    def test_run_tasks_blocking_returns_exit_zero_duration(self):
+        from types import SimpleNamespace
+        from module.game.cloud_errors import CloudGamePaidTimeExhaustedError, CloudGameZeroDurationError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_file = Path(tmp) / "worker_quota.json"
+            with (
+                mock.patch("plugins.headless_server.runtime.install_cloud_hooks"),
+                mock.patch("plugins.headless_server.runtime.install_no_notify_hook"),
+            ):
+                # 1. Direct CloudGameZeroDurationError
+                with mock.patch(
+                    "plugins.headless_server.runtime.runpy.run_path",
+                    side_effect=CloudGameZeroDurationError("云游戏剩余时长为 0，停止运行"),
+                ):
+                    rc1 = self.runtime.run_tasks_blocking(
+                        ["main"], exit_browser_after=False, notify=False, quota_file=str(q_file)
+                    )
+                self.assertEqual(rc1, EXIT_ZERO_DURATION)
+                self.assertTrue((read_quota_file(q_file) or {}).get("exhausted"))
+                q_file.unlink(missing_ok=True)
+
+                # 2. Direct CloudGamePaidTimeExhaustedError (subclasses SystemExit)
+                with mock.patch(
+                    "plugins.headless_server.runtime.runpy.run_path",
+                    side_effect=CloudGamePaidTimeExhaustedError("云游戏付费时长已耗尽，游戏中断"),
+                ):
+                    rc2 = self.runtime.run_tasks_blocking(
+                        ["main"], exit_browser_after=False, notify=False, quota_file=str(q_file)
+                    )
+                self.assertEqual(rc2, EXIT_ZERO_DURATION)
+                q_file.unlink(missing_ok=True)
+
+                # 3. SystemExit(1) with run_session.record reason="cloud_game_paid_time_exhausted"
+                fake_runs = SimpleNamespace(
+                    _current_session=SimpleNamespace(
+                        record={"reason": "cloud_game_paid_time_exhausted", "error": "付费时长已耗尽"}
+                    )
+                )
+                with (
+                    mock.patch.dict(sys.modules, {"utils.runs": fake_runs}),
+                    mock.patch("plugins.headless_server.runtime.runpy.run_path", side_effect=SystemExit(1)),
+                ):
+                    rc3 = self.runtime.run_tasks_blocking(
+                        ["main"], exit_browser_after=False, notify=False, quota_file=str(q_file)
+                    )
+                self.assertEqual(rc3, EXIT_ZERO_DURATION)
+
+    def test_worker_sequence_live_quota_and_no_playtime_result(self):
+        import main_headless
+
+        # Verify CLI --quota-file forwarding
+        with mock.patch("plugins.headless_server.runtime.HeadlessRuntime") as rt_cls:
+            rt_inst = rt_cls.return_value
+            rt_inst.run_tasks_blocking.return_value = EXIT_ZERO_DURATION
+            rc_cli = main_headless.main(["--worker", "--task", "main", "--quota-file", "/tmp/q_test.json"])
+            self.assertEqual(rc_cli, EXIT_ZERO_DURATION)
+            self.assertEqual(rt_inst.run_tasks_blocking.call_args.kwargs["quota_file"], "/tmp/q_test.json")
+
+        # Verify live quota streaming during running + clean no_playtime on EXIT_ZERO_DURATION
+        live_seen: list[dict] = []
+
+        def fake_popen(cmd, **kwargs):
+            q_idx = cmd.index("--quota-file") + 1
+            q_path = Path(cmd[q_idx])
+            self.assertEqual(kwargs["env"]["M7A_QUOTA_FILE"], str(q_path))
+            self.runtime._quota_file = q_path
+            self.runtime._task_state["running"] = True
+
+            quota_payload = parse_cloud_quota_from_text("畅玩卡 未开通\n免费时长 0分钟\n星云币 0分钟")
+
+            def _lines():
+                yield "2026-12-18 07:00:00 | INFO | 正在检测云游戏剩余时长...\n"
+                write_quota_file(q_path, quota_payload)
+                # Poll get_task_status while worker is still running -> must see cloud_quota LIVE!
+                st_live = self.runtime.get_task_status()
+                live_seen.append(st_live["cloud_quota"])
+                yield f"2026-12-18 07:00:01 | ERROR | {NO_PLAYTIME_ERROR_MESSAGE}\n"
+
+            proc = mock.MagicMock()
+            proc.pid = 22222
+            proc.stdout = _lines()
+            proc.wait.return_value = EXIT_ZERO_DURATION
+            return proc
+
+        with mock.patch("plugins.headless_server.runtime.subprocess.Popen", side_effect=fake_popen) as popen_mock:
+            self.runtime._run_worker_sequence(
+                tasks=["daily", "power"],
+                workflow_name="",
+                workflow_step_path="",
+                account_tag="default",
+                exit_browser_after=True,
+                notify=False,
+                run_id="test-zero-1",
+            )
+
+        # Must abort immediately after first unit (never launch second unit "power")
+        self.assertEqual(popen_mock.call_count, 1)
+        self.assertEqual(len(live_seen), 1)
+        self.assertTrue(live_seen[0]["exhausted"])
+
+        final_st = self.runtime.get_task_status()
+        self.assertFalse(final_st["running"])
+        self.assertEqual(final_st["last_exit_code"], EXIT_ZERO_DURATION)
+        self.assertEqual(final_st["last_result"], "no_playtime")
+        self.assertEqual(final_st["last_error"], NO_PLAYTIME_ERROR_MESSAGE)
+        self.assertIsNotNone(final_st["cloud_quota"])
+        self.assertTrue(final_st["cloud_quota"]["exhausted"])
+        self.assertEqual(final_st["cloud_quota"]["remaining_minutes"], 0)
 
 
 if __name__ == "__main__":

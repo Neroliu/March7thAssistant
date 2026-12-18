@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,8 @@ from plugins.headless_server.hooks import (
 from plugins.headless_server.settings import PluginSettingsStore, sanitize_account_tag
 
 logger = logging.getLogger("headless_server.cloud_bridge")
+
+NO_PLAYTIME_ERROR_MESSAGE = "云游戏无畅玩卡且可用游戏时长为 0，已自动停止任务"
 
 _ENTRY_STATE_JS = """
 const visible = el => el && el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
@@ -60,14 +63,93 @@ return { state: 'loading', logged_in: false };
 """
 
 _WALLET_JS = """
+const visible = el => {
+  if (!el) return false;
+  const rects = el.getClientRects();
+  if (!rects || !rects.length) return false;
+  const st = getComputedStyle(el);
+  return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0;
+};
 const textOf = sel => {
   const el = document.querySelector(sel);
   return el ? (el.textContent || '').trim() : '';
 };
-const paidRaw = textOf("#app > div.home-wrapper > div.welcome > div.welcome-wrapper > div > div.wel-card__content > div.wel-card__content--wallet > div.wallet-item.coin > div.left > span:nth-child(1) > span.left__value > span:nth-child(1)");
-const freeRaw = textOf("#app > div.home-wrapper > div.welcome > div.welcome-wrapper > div > div.wel-card__content > div.wel-card__content--wallet > div.wallet-item.ft > div.left > span > span:nth-child(2)");
+const firstVisibleText = sels => {
+  for (const sel of sels) {
+    try {
+      for (const el of document.querySelectorAll(sel)) {
+        if (visible(el)) {
+          const t = (el.innerText || el.textContent || '').trim();
+          if (t) return t;
+        }
+      }
+    } catch (_) {}
+  }
+  return '';
+};
+const paidExact = textOf("#app > div.home-wrapper > div.welcome > div.welcome-wrapper > div > div.wel-card__content > div.wel-card__content--wallet > div.wallet-item.coin > div.left > span:nth-child(1) > span.left__value > span:nth-child(1)");
+const freeExact = textOf("#app > div.home-wrapper > div.welcome > div.welcome-wrapper > div > div.wel-card__content > div.wel-card__content--wallet > div.wallet-item.ft > div.left > span > span:nth-child(2)");
+const paidRaw = paidExact || firstVisibleText(["div.wel-card__content--wallet div.wallet-item.coin .left__value", "div.wallet-item.coin"]);
+const freeRaw = freeExact || firstVisibleText(["div.wel-card__content--wallet div.wallet-item.ft", "div.wallet-item.ft"]);
+const passRaw = firstVisibleText([
+  "div.wel-card__content--wallet div.wallet-item.card",
+  "div.wel-card__content--wallet div.wallet-item.pass",
+  "div.wel-card__content--wallet div.wallet-item.vip",
+  "div.wel-card__content--wallet [class*='pass']",
+  "div.wel-card__content--wallet [class*='card']",
+  "div.welcome-wrapper [class*='changwan']",
+  "div.welcome-wrapper [class*='pass']"
+]);
+const walletEl = document.querySelector("div.wel-card__content--wallet");
+const walletRendered = Boolean(walletEl && visible(walletEl) && (walletEl.innerText || walletEl.textContent || '').trim());
+const walletText = walletRendered
+  ? (walletEl.innerText || walletEl.textContent || '').trim().slice(0, 1200)
+  : firstVisibleText(["div.welcome-wrapper", "div.wel-card__content"]).slice(0, 1200);
+const dialogTexts = [];
+for (const sel of ["[aria-labelledby='温馨提示']", ".el-dialog", ".mhy-dialog", "[role='dialog']", ".el-message-box"]) {
+  try {
+    for (const el of document.querySelectorAll(sel)) {
+      if (visible(el)) {
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t && !dialogTexts.includes(t)) dialogTexts.push(t.slice(0, 600));
+      }
+    }
+  } catch (_) {}
+}
 const aidRaw = textOf("div.user-aid.wel-card__aid");
-return { paid_raw: paidRaw, free_raw: freeRaw, aid: aidRaw };
+const bodyText = document.body ? (document.body.innerText || '').trim().slice(0, 2000) : '';
+return {
+  paid_raw: paidRaw,
+  free_raw: freeRaw,
+  pass_raw: passRaw,
+  wallet_text: walletText,
+  wallet_rendered: walletRendered,
+  dialog_text: dialogTexts.join('\\n'),
+  body_text: bodyText,
+  aid: aidRaw
+};
+"""
+
+_DIALOG_ONLY_JS = """
+const visible = el => {
+  if (!el) return false;
+  const rects = el.getClientRects();
+  if (!rects || !rects.length) return false;
+  const st = getComputedStyle(el);
+  return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity || '1') > 0;
+};
+const dialogTexts = [];
+for (const sel of ["[aria-labelledby='温馨提示']", ".el-dialog", ".mhy-dialog", "[role='dialog']", ".el-message-box"]) {
+  try {
+    for (const el of document.querySelectorAll(sel)) {
+      if (visible(el)) {
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t && !dialogTexts.includes(t)) dialogTexts.push(t.slice(0, 600));
+      }
+    }
+  } catch (_) {}
+}
+return { dialog_text: dialogTexts.join('\\n') };
 """
 
 _DISABLE_POINTER_LOCK_JS = """
@@ -99,6 +181,365 @@ def _parse_minutes(raw: str) -> int | None:
         return None
     m = re.search(r"(\d+)", raw.replace(",", ""))
     return int(m.group(1)) if m else None
+
+
+def make_empty_cloud_quota(*, supported: bool = True) -> dict[str, Any]:
+    """Return a default unchecked cloud_quota dict matching the unified 5-game schema."""
+    return {
+        "supported": bool(supported),
+        "checked": False,
+        "has_pass": None,
+        "pass_name": "",
+        "pass_days_left": None,
+        "pass_expire_text": "",
+        "remaining_minutes": None,
+        "free_minutes": None,
+        "paid_minutes": None,
+        "remaining_text": "",
+        "can_play": None,
+        "exhausted": False,
+        "raw_summary": "",
+    }
+
+
+def make_exhausted_cloud_quota(raw_summary: str = NO_PLAYTIME_ERROR_MESSAGE) -> dict[str, Any]:
+    """Return a positively confirmed zero-playtime cloud_quota dict."""
+    q = make_empty_cloud_quota(supported=True)
+    q.update(
+        {
+            "checked": True,
+            "has_pass": False,
+            "pass_name": "畅玩卡",
+            "remaining_minutes": 0,
+            "remaining_text": "0分钟",
+            "can_play": False,
+            "exhausted": True,
+            "raw_summary": raw_summary,
+        }
+    )
+    return q
+
+
+def format_remaining_minutes(minutes: int | None) -> str:
+    if minutes is None:
+        return ""
+    total = max(0, int(minutes))
+    if total == 0:
+        return "0分钟"
+    hours, mins = divmod(total, 60)
+    if hours > 0 and mins > 0:
+        return f"{hours}小时{mins}分钟"
+    if hours > 0:
+        return f"{hours}小时"
+    return f"{mins}分钟"
+
+
+def _parse_duration_expr(raw: str, *, allow_bare_number: bool = False) -> int | None:
+    if not raw:
+        return None
+    s = raw.replace(",", "").strip()
+    if not s:
+        return None
+    m_hm = re.search(r"(\d+)\s*(?:小时|时)\s*(\d+)\s*分(?:钟)?", s)
+    if m_hm:
+        return int(m_hm.group(1)) * 60 + int(m_hm.group(2))
+    m_hms = re.search(r"\b(\d{1,3}):(\d{2}):(\d{2})\b", s)
+    if m_hms:
+        h, m, sec = int(m_hms.group(1)), int(m_hms.group(2)), int(m_hms.group(3))
+        total = h * 60 + m
+        return 1 if (total == 0 and sec > 0) else total
+    m_h = re.search(r"(\d+)\s*小时", s)
+    if m_h:
+        return int(m_h.group(1)) * 60
+    m_m = re.search(r"(\d+)\s*分(?:钟)?", s)
+    if m_m:
+        return int(m_m.group(1))
+    if allow_bare_number:
+        m_num = re.fullmatch(r"\s*(\d+)\s*", s)
+        if m_num:
+            return int(m_num.group(1))
+    return None
+
+
+def _extract_labeled_minutes(text: str, label_pattern: str) -> int | None:
+    if not text:
+        return None
+    pat = re.compile(
+        rf"(?:{label_pattern})[^\n\d]{{0,16}}"
+        r"(?:(?:可兑换|约)\s*)?"
+        r"(?:"
+        r"(?P<hm_h>\d+)\s*(?:小时|时)\s*(?P<hm_m>\d+)\s*分(?:钟)?|"
+        r"(?P<hms_h>\d{1,3}):(?P<hms_m>\d{2}):(?P<hms_s>\d{2})|"
+        r"(?P<h>\d+)\s*小时|"
+        r"(?P<m>\d[\d,]*)\s*分(?:钟)?"
+        r")"
+    )
+    m = pat.search(text)
+    if not m:
+        return None
+    if m.group("hm_h") is not None:
+        return int(m.group("hm_h")) * 60 + int(m.group("hm_m"))
+    if m.group("hms_h") is not None:
+        h, mins, sec = int(m.group("hms_h")), int(m.group("hms_m")), int(m.group("hms_s"))
+        total = h * 60 + mins
+        return 1 if (total == 0 and sec > 0) else total
+    if m.group("h") is not None:
+        return int(m.group("h")) * 60
+    if m.group("m") is not None:
+        return int(m.group("m").replace(",", ""))
+    return None
+
+
+def _parse_expire_days_left(date_str: str) -> int | None:
+    m = re.search(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", date_str or "")
+    if not m:
+        return None
+    try:
+        exp = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        today = datetime.now().date()
+        return max(0, (exp - today).days)
+    except ValueError:
+        return None
+
+
+_PASS_ACTIVE_DAYS_RE = re.compile(
+    r"(?P<name>尊享畅玩卡|畅玩卡|无限畅玩|畅玩会员|月卡)\s*[:：]?\s*"
+    r"(?:有效期内|生效中|已开通)?\s*剩余\s*(?P<days>\d+)\s*天"
+)
+_PASS_ACTIVE_DAYS_REV_RE = re.compile(
+    r"剩余\s*(?P<days>\d+)\s*天[^\n]{0,12}(?P<name>尊享畅玩卡|畅玩卡|畅玩会员)"
+)
+_PASS_ACTIVE_HOURS_RE = re.compile(
+    r"(?P<name>尊享畅玩卡|畅玩卡|无限畅玩|畅玩会员|月卡)\s*[:：]?\s*剩余\s*(?P<hours>\d+)\s*小时"
+)
+_PASS_ACTIVE_EXPIRE_RE = re.compile(
+    r"(?P<name>尊享畅玩卡|畅玩卡|无限畅玩|畅玩会员|月卡)[^\n]{0,16}"
+    r"(?:有效期(?:至|到)\s*(?P<dt1>\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)|(?P<dt2>\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s*到期)"
+)
+_PASS_ACTIVE_STATUS_RE = re.compile(
+    r"(?P<name>尊享畅玩卡|畅玩卡|无限畅玩|畅玩会员)\s*[:：]?\s*(?P<status>已开通|生效中|无限畅玩中|畅玩中|有效期内)"
+)
+_PASS_INACTIVE_AFTER_RE = re.compile(
+    r"(?P<name>尊享畅玩卡|畅玩卡|畅玩会员)[^\n]{0,16}(?:未开通|未生效|已过期|已到期|已失效|立即开通|去开通|立即购买|去购买)"
+)
+_PASS_INACTIVE_BEFORE_RE = re.compile(
+    r"(?:未开通|无|立即开通|去开通|开通|购买)\s*(?P<name>尊享畅玩卡|畅玩卡|畅玩会员)"
+)
+_COIN_RAW_RE = re.compile(
+    r"(?:星云币|米云币)\s*[:：]?\s*(\d[\d,]*)(?:\s*(?:币|个))?(?!\s*(?:小时|分|天|元|¥))"
+)
+_HARD_ZERO_DURATION_RE = re.compile(
+    r"星云币时长不足|米云币时长不足|无法消耗免费时长|免费时长已用完且无付费时长|"
+    r"付费时长已耗尽|剩余时长为\s*0|可用(?:游戏)?时长为\s*0|暂无可用时长|"
+    r"时长已用尽|时长已耗尽|游戏时间已耗尽|(?:云游戏|游戏|可用|剩余)?时长不足|请购买时长"
+)
+
+
+def parse_cloud_quota_from_text(text: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse miHoYo Cloud (sr.mihoyo.com/cloud) pass & playtime quota into the unified schema.
+
+    Follows the strict zero-false-positive rule: ``exhausted`` is True ONLY when
+    positively confirmed (``checked == True and has_pass is False and remaining_minutes == 0``,
+    or an explicit zero-duration error/prompt is detected while not holding an active pass).
+    """
+    info = extra if isinstance(extra, dict) else {}
+    paid_raw = str(info.get("paid_raw") or "").strip()
+    free_raw = str(info.get("free_raw") or "").strip()
+    pass_raw = str(info.get("pass_raw") or "").strip()
+    wallet_text = str(info.get("wallet_text") or "").strip()
+    dialog_text = str(info.get("dialog_text") or "").strip()
+    wallet_rendered = bool(info.get("wallet_rendered", False))
+    explicit_zero_flag = bool(info.get("explicit_zero_error", False))
+
+    body_text = str(text or "").strip()
+    pass_pool = "\n".join(p for p in (pass_raw, wallet_text, body_text) if p)
+    duration_pool = "\n".join(p for p in (wallet_text, body_text) if p)
+    prompt_pool = "\n".join(p for p in (dialog_text, body_text) if p)
+
+    has_pass: bool | None = None
+    pass_name = ""
+    pass_days_left: int | None = None
+    pass_expire_text = ""
+
+    # 1. Detect active pass first (avoiding marketing copy like "开通畅玩卡")
+    if pass_pool:
+        m_days = _PASS_ACTIVE_DAYS_RE.search(pass_pool) or _PASS_ACTIVE_DAYS_REV_RE.search(pass_pool)
+        if m_days:
+            has_pass = True
+            pass_name = m_days.group("name")
+            pass_days_left = int(m_days.group("days"))
+            pass_expire_text = f"剩余{pass_days_left}天"
+        elif (m_hours := _PASS_ACTIVE_HOURS_RE.search(pass_pool)) is not None:
+            has_pass = True
+            pass_name = m_hours.group("name")
+            pass_days_left = 0
+            pass_expire_text = f"剩余{int(m_hours.group('hours'))}小时"
+        elif (m_exp := _PASS_ACTIVE_EXPIRE_RE.search(pass_pool)) is not None:
+            has_pass = True
+            pass_name = m_exp.group("name")
+            dt_str = m_exp.group("dt1") or m_exp.group("dt2") or ""
+            pass_expire_text = f"有效期至{dt_str}" if dt_str else "生效中"
+            pass_days_left = _parse_expire_days_left(dt_str)
+        elif (m_st := _PASS_ACTIVE_STATUS_RE.search(pass_pool)) is not None:
+            has_pass = True
+            pass_name = m_st.group("name")
+            pass_expire_text = m_st.group("status")
+        elif "本次游戏将使用畅玩卡无限畅玩" in pass_pool:
+            has_pass = True
+            pass_name = "畅玩卡"
+            pass_expire_text = "生效中"
+        else:
+            m_inact = _PASS_INACTIVE_AFTER_RE.search(pass_pool) or _PASS_INACTIVE_BEFORE_RE.search(pass_pool)
+            if m_inact:
+                has_pass = False
+                pass_name = m_inact.group("name")
+            elif "无畅玩卡" in pass_pool:
+                has_pass = False
+                pass_name = "畅玩卡"
+
+    # 2. Parse free & paid minutes (dedicated DOM selectors take priority, then labeled text)
+    free_minutes = _parse_duration_expr(free_raw, allow_bare_number=True)
+    paid_minutes = _parse_duration_expr(paid_raw, allow_bare_number=True)
+
+    if free_minutes is None and duration_pool:
+        free_minutes = _extract_labeled_minutes(duration_pool, r"剩余免费时长|今日免费时长|免费时长")
+    if paid_minutes is None and duration_pool:
+        paid_minutes = _extract_labeled_minutes(
+            duration_pool,
+            r"星云币时长|米云币时长|付费时长|云币时长|星云币|米云币",
+        )
+    if paid_minutes is None and duration_pool:
+        m_coin = _COIN_RAW_RE.search(duration_pool)
+        if m_coin:
+            coins = int(m_coin.group(1).replace(",", ""))
+            paid_minutes = 0 if coins == 0 else max(1, coins // 10)
+
+    generic_total = _extract_labeled_minutes(
+        duration_pool,
+        r"剩余可用时长|可用游戏时长|可用时长|剩余游戏时长|剩余时长|游戏时长",
+    )
+
+    # When the full wallet container is visibly rendered with both free & paid values
+    # and no active pass indicator exists, positively confirm has_pass = False.
+    if has_pass is None and wallet_rendered and free_minutes is not None and paid_minutes is not None:
+        has_pass = False
+        if not pass_name:
+            pass_name = "畅玩卡"
+
+    # 3. Detect explicit zero-duration / insufficient playtime dialogs or error strings
+    explicit_zero_match = _HARD_ZERO_DURATION_RE.search(prompt_pool) if prompt_pool else None
+    explicit_zero = explicit_zero_flag or bool(explicit_zero_match)
+    if (
+        not explicit_zero
+        and prompt_pool
+        and "免费时长已用完" in prompt_pool
+        and has_pass is not True
+        and (paid_minutes == 0 or (paid_minutes is None and bool(dialog_text)))
+    ):
+        explicit_zero = True
+
+    # 4. Compute remaining_minutes safely (never treat partial free=0 with unknown paid as total=0)
+    remaining_minutes: int | None
+    if free_minutes is not None and paid_minutes is not None:
+        remaining_minutes = free_minutes + paid_minutes
+    elif free_minutes is not None and free_minutes > 0:
+        remaining_minutes = free_minutes
+    elif paid_minutes is not None and paid_minutes > 0:
+        remaining_minutes = paid_minutes
+    elif generic_total is not None:
+        remaining_minutes = generic_total
+    elif explicit_zero and has_pass is not True:
+        remaining_minutes = 0
+    else:
+        remaining_minutes = None
+
+    checked = (
+        has_pass is not None
+        or free_minutes is not None
+        or paid_minutes is not None
+        or remaining_minutes is not None
+        or explicit_zero
+    )
+
+    exhausted = False
+    if explicit_zero and has_pass is not True:
+        exhausted = True
+        if has_pass is None:
+            has_pass = False
+            if not pass_name:
+                pass_name = "畅玩卡"
+        if remaining_minutes is None:
+            remaining_minutes = 0
+    elif checked and has_pass is False and remaining_minutes == 0:
+        exhausted = True
+
+    can_play: bool | None
+    if exhausted:
+        can_play = False
+    elif has_pass is True or (remaining_minutes is not None and remaining_minutes > 0):
+        can_play = True
+    else:
+        can_play = None
+
+    remaining_text = format_remaining_minutes(remaining_minutes)
+
+    summary_parts: list[str] = []
+    if has_pass is True:
+        p_label = pass_name or "畅玩卡"
+        summary_parts.append(f"{p_label} {pass_expire_text}".strip())
+    elif has_pass is False:
+        summary_parts.append(f"未开通{pass_name or '畅玩卡'}")
+    if remaining_minutes is not None:
+        detail_bits: list[str] = []
+        if free_minutes is not None:
+            detail_bits.append(f"免费 {free_minutes}分钟")
+        if paid_minutes is not None:
+            detail_bits.append(f"付费 {paid_minutes}分钟")
+        detail = f"（{' / '.join(detail_bits)}）" if detail_bits else ""
+        summary_parts.append(f"剩余时长 {remaining_text}{detail}")
+    elif free_minutes is not None:
+        summary_parts.append(f"免费时长 {free_minutes}分钟")
+    elif paid_minutes is not None:
+        summary_parts.append(f"付费时长 {paid_minutes}分钟")
+    if explicit_zero_match:
+        summary_parts.append(explicit_zero_match.group(0))
+
+    return {
+        "supported": True,
+        "checked": bool(checked),
+        "has_pass": has_pass,
+        "pass_name": pass_name if has_pass is not None else "",
+        "pass_days_left": pass_days_left,
+        "pass_expire_text": pass_expire_text,
+        "remaining_minutes": remaining_minutes,
+        "free_minutes": free_minutes,
+        "paid_minutes": paid_minutes,
+        "remaining_text": remaining_text,
+        "can_play": can_play,
+        "exhausted": bool(exhausted),
+        "raw_summary": " | ".join(summary_parts),
+    }
+
+
+def probe_cloud_quota(driver: Any, *, dialog_only: bool = False) -> tuple[dict[str, Any], str]:
+    """Probe the active sr.mihoyo.com/cloud DOM and return ``(cloud_quota, aid)``."""
+    if driver is None:
+        return make_empty_cloud_quota(), ""
+    try:
+        if dialog_only:
+            raw = driver.execute_script(_DIALOG_ONLY_JS) or {}
+            dlg = str(raw.get("dialog_text") or "")
+            if not dlg:
+                return make_empty_cloud_quota(), ""
+            return parse_cloud_quota_from_text("", {"dialog_text": dlg}), ""
+        raw = driver.execute_script(_WALLET_JS) or {}
+        if not isinstance(raw, dict):
+            return make_empty_cloud_quota(), ""
+        quota = parse_cloud_quota_from_text(str(raw.get("body_text") or ""), raw)
+        return quota, str(raw.get("aid") or "")
+    except Exception as exc:
+        logger.debug("probe_cloud_quota failed: %s", exc)
+        return make_empty_cloud_quota(), ""
 
 
 def _decode_qr_url(png_bytes: bytes) -> str:
@@ -149,6 +590,7 @@ class CloudBrowserBridge:
         self._qr_link: str = ""
         self._qr_updated_at: float = 0.0
         self._new_doc_script_ids: list[str] = []
+        self._last_cloud_quota: dict[str, Any] | None = None
 
     def _cloud_cfg(self) -> dict[str, Any]:
         return dict(self.settings_store.get().get("cloud") or {})
@@ -469,6 +911,7 @@ class CloudBrowserBridge:
             self._qr_link = ""
             self._qr_updated_at = 0.0
             self._last_state = "stopped"
+            self._last_cloud_quota = None
             return self.get_status(live=False)
 
     def restart(self, *, account_tag: str | None = None) -> dict[str, Any]:
@@ -487,6 +930,11 @@ class CloudBrowserBridge:
             free_min: int | None = None
             aid = ""
             url = ""
+            cloud_quota = (
+                dict(self._last_cloud_quota)
+                if (connected and not live and isinstance(self._last_cloud_quota, dict))
+                else make_empty_cloud_quota()
+            )
 
             if connected and live:
                 try:
@@ -500,11 +948,27 @@ class CloudBrowserBridge:
                     logged_in = bool(info.get("logged_in", False))
                     self._last_state = state
                     self._last_logged_in = logged_in
-                    if logged_in and state in ("signed_in_lobby", "lobby", "select_queue"):
-                        wallet = self._driver.execute_script(_WALLET_JS) or {}
-                        paid_min = _parse_minutes(str(wallet.get("paid_raw") or ""))
-                        free_min = _parse_minutes(str(wallet.get("free_raw") or ""))
-                        aid = str(wallet.get("aid") or "")
+                    if not logged_in or state == "login":
+                        self._last_cloud_quota = None
+                        cloud_quota = make_empty_cloud_quota()
+                    elif state in ("signed_in_lobby", "lobby", "select_queue"):
+                        probed, aid = probe_cloud_quota(self._driver)
+                        if probed.get("checked"):
+                            self._last_cloud_quota = dict(probed)
+                            cloud_quota = probed
+                        elif isinstance(self._last_cloud_quota, dict):
+                            cloud_quota = dict(self._last_cloud_quota)
+                        paid_min = cloud_quota.get("paid_minutes")
+                        free_min = cloud_quota.get("free_minutes")
+                    else:
+                        dlg_quota, _ = probe_cloud_quota(self._driver, dialog_only=True)
+                        if dlg_quota.get("exhausted") is True:
+                            self._last_cloud_quota = dict(dlg_quota)
+                            cloud_quota = dlg_quota
+                        elif isinstance(self._last_cloud_quota, dict):
+                            cloud_quota = dict(self._last_cloud_quota)
+                        paid_min = cloud_quota.get("paid_minutes")
+                        free_min = cloud_quota.get("free_minutes")
                     self._last_error = ""
                 except Exception as exc:
                     self._last_error = str(exc)
@@ -527,8 +991,15 @@ class CloudBrowserBridge:
                 "remaining_paid_minutes": paid_min,
                 "remaining_free_minutes": free_min,
                 "remaining_total_minutes": (
-                    (paid_min or 0) + (free_min or 0) if (paid_min is not None or free_min is not None) else None
+                    cloud_quota.get("remaining_minutes")
+                    if cloud_quota.get("remaining_minutes") is not None
+                    else (
+                        (paid_min or 0) + (free_min or 0)
+                        if (paid_min is not None or free_min is not None)
+                        else None
+                    )
                 ),
+                "cloud_quota": cloud_quota,
                 "qr_available": qr_available,
                 "qr_link": self._qr_link,
                 "last_error": self._last_error,
@@ -692,6 +1163,7 @@ class CloudBrowserBridge:
                 "qr_link": self._qr_link,
                 "captcha_required": captcha_required,
                 "captcha": {"active": captcha_required, "box": captcha_box, "hint": "请在画面中完成滑块/点选验证" if captcha_required else ""},
+                "cloud_quota": base.get("cloud_quota") or make_empty_cloud_quota(),
                 "error_message": error_message or base.get("last_error", ""),
             }
 
@@ -1004,6 +1476,14 @@ class CloudBrowserBridge:
             st = self.get_status(live=True)
             if not st["logged_in"]:
                 return {"ok": False, "message": "云游戏尚未登录，请先扫码或手机号登录", "status": st}
+            if (st.get("cloud_quota") or {}).get("exhausted") is True:
+                return {
+                    "ok": False,
+                    "result": "no_playtime",
+                    "message": NO_PLAYTIME_ERROR_MESSAGE,
+                    "cloud_quota": st.get("cloud_quota"),
+                    "status": st,
+                }
             if st["state"] == "game_running":
                 return {"ok": True, "message": "已在云游戏画面中", "status": st}
             try:
@@ -1021,6 +1501,14 @@ class CloudBrowserBridge:
             deadline = time.monotonic() + max(5.0, float(timeout))
             while time.monotonic() < deadline:
                 cur = self.get_status(live=True)
+                if (cur.get("cloud_quota") or {}).get("exhausted") is True:
+                    return {
+                        "ok": False,
+                        "result": "no_playtime",
+                        "message": NO_PLAYTIME_ERROR_MESSAGE,
+                        "cloud_quota": cur.get("cloud_quota"),
+                        "status": cur,
+                    }
                 if cur["state"] == "select_queue":
                     q_idx = 0 if use_paid_time and (cur.get("remaining_paid_minutes") or 0) > 0 else 1
                     try:

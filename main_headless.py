@@ -53,6 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--settings-path", default="", help=argparse.SUPPRESS)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--preview-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--quota-file", default="", help=argparse.SUPPRESS)
     parser.add_argument("--no-notify", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
@@ -128,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
             exit_browser_after=bool(args.exit),
             notify=not args.no_notify,
             preview_file=args.preview_file or None,
+            quota_file=args.quota_file or os.environ.get("M7A_QUOTA_FILE") or None,
         )
     finally:
         if not args.worker:

@@ -74,6 +74,9 @@ DEFAULT_SR_OP_BIZ = "clgm_hkrpg-cn"
 DEFAULT_SR_APP_ID = "8"
 DEFAULT_SR_CHANNEL_ID = "1"
 DEFAULT_SR_CLIENT_TYPE = "16"
+DEFAULT_SR_PASSPORT_CLIENT_TYPE = "22"
+DEFAULT_SR_PASSPORT_SDK_VERSION = "2.60.0"
+DEFAULT_SR_COMBO_MDK_VERSION = "2.54.0"
 DEFAULT_SR_APP_VERSION = "4.7.0"
 DEFAULT_SR_SYS_VERSION = "Windows 10"
 DEFAULT_SR_CPS = "pc_mihoyo"
@@ -536,6 +539,8 @@ def parse_wallet_response_to_cloud_quota(wallet_data: dict[str, Any] | None) -> 
     coin_obj = wallet_data.get("coin") if isinstance(wallet_data.get("coin"), dict) else {}
     free_obj = wallet_data.get("free_time") if isinstance(wallet_data.get("free_time"), dict) else {}
     card_obj = wallet_data.get("play_card") if isinstance(wallet_data.get("play_card"), dict) else {}
+    status_obj = wallet_data.get("status") if isinstance(wallet_data.get("status"), dict) else {}
+    wallet_status = _safe_int(status_obj.get("status"))
 
     # Play card (畅玩卡)
     has_pass: bool | None = None
@@ -564,13 +569,13 @@ def parse_wallet_response_to_cloud_quota(wallet_data: dict[str, Any] | None) -> 
     # Free time (minutes in miHoYo Cloud wallet API)
     free_minutes = _safe_int(free_obj.get("free_time"))
 
-    # Paid time from coins (星云币: coin_num // exchange, default 10 coins/min)
+    # Paid time from coins (星云币: coin_num // exchange, default 10 coins/min; < exchange yields 0 min per live N())
     paid_minutes: int | None = None
     if coin_obj:
         coin_num = _safe_int(coin_obj.get("coin_num"))
         exchange = _safe_int(coin_obj.get("exchange"), 10) or 10
         if coin_num is not None:
-            paid_minutes = 0 if coin_num <= 0 else max(1, coin_num // max(1, exchange))
+            paid_minutes = 0 if coin_num < max(1, exchange) else (coin_num // max(1, exchange))
 
     total_time_raw = _safe_int(wallet_data.get("total_time"))
     if free_minutes is not None and paid_minutes is not None:
@@ -584,8 +589,14 @@ def parse_wallet_response_to_cloud_quota(wallet_data: dict[str, Any] | None) -> 
     else:
         remaining_minutes = None
 
-    checked = has_pass is not None or remaining_minutes is not None
-    exhausted = bool(checked and has_pass is False and remaining_minutes == 0)
+    # Live mod 80120: status.status == 4 (INSUFFICIENTCOIN)
+    insufficient_status = wallet_status == 4
+    checked = has_pass is not None or remaining_minutes is not None or wallet_status is not None
+    exhausted = bool(
+        checked
+        and has_pass is not True
+        and (insufficient_status or (has_pass is False and remaining_minutes == 0))
+    )
     if exhausted:
         can_play: bool | None = False
     elif has_pass is True or (remaining_minutes is not None and remaining_minutes > 0):
@@ -1370,6 +1381,71 @@ class MihoyoStarRailCloudHttpClient:
                 raise NativeStreamError(f"Unexpected non-object JSON from {url}")
             return parsed
 
+    def _build_passport_headers(self, *, cookie_header: str = "") -> dict[str, str]:
+        """Build headers matching live ``mihoyo-account-sdk`` v2.60.0 ``ah()`` for ``webVerifyForGame``."""
+        headers: dict[str, str] = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "Origin": "https://sr.mihoyo.com",
+            "Referer": "https://sr.mihoyo.com/",
+            "User-Agent": DEFAULT_SR_USER_AGENT,
+            "x-rpc-app_id": self.passport_app_id,
+            "x-rpc-app_version": "",
+            "x-rpc-game_biz": self.game_biz,
+            "x-rpc-sdk_version": DEFAULT_SR_PASSPORT_SDK_VERSION,
+            "x-rpc-client_type": DEFAULT_SR_PASSPORT_CLIENT_TYPE,
+            "x-rpc-device_id": self.device_id,
+            "x-rpc-device_name": "Chrome",
+            "x-rpc-device_model": "Chrome",
+            "x-rpc-device_os": self.sys_version,
+        }
+        if self.device_fp:
+            headers["x-rpc-device_fp"] = self.device_fp
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        return headers
+
+    def _build_combo_headers(self, *, cookie_header: str = "") -> dict[str, str]:
+        """Build headers matching live ``combo-web`` ``$e`` interceptor for ``webLogin`` / ``v2/login``."""
+        headers: dict[str, str] = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "Origin": "https://sr.mihoyo.com",
+            "Referer": "https://sr.mihoyo.com/",
+            "User-Agent": DEFAULT_SR_USER_AGENT,
+            "x-rpc-device_id": self.device_id,
+            "x-rpc-language": "zh-cn",
+            "x-rpc-client_type": DEFAULT_SR_PASSPORT_CLIENT_TYPE,
+            "x-rpc-game_biz": self.game_biz,
+            "x-rpc-device_model": "Chrome",
+            "x-rpc-device_name": "Chrome",
+            "x-rpc-device_os": self.sys_version,
+            "x-rpc-mdk_version": DEFAULT_SR_COMBO_MDK_VERSION,
+            "x-rpc-channel_id": self.channel_id,
+        }
+        if self.device_fp:
+            headers["x-rpc-device_fp"] = self.device_fp
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        return headers
+
+    def _build_combo_v2_login_body(self, *, uid: str, token: str) -> dict[str, Any]:
+        """Build signed ``combo/granter/login/v2/login`` body (int ``app_id``/``channel_id``, JSON-str ``data``)."""
+        data_json = json.dumps({"uid": str(uid), "token": str(token), "guest": False}, separators=(",", ":"))
+        sign_fields = {
+            "app_id": str(self.app_id),
+            "channel_id": str(self.channel_id),
+            "data": data_json,
+            "device": self.device_id,
+        }
+        return {
+            "app_id": int(self.app_id),
+            "channel_id": int(self.channel_id),
+            "data": data_json,
+            "device": self.device_id,
+            "sign": sign_mihoyo_hmac(sign_fields, app_key=self.combo_app_key),
+        }
+
     def _api_call(
         self,
         method: str,
@@ -1379,10 +1455,11 @@ class MihoyoStarRailCloudHttpClient:
         base_url: str | None = None,
         include_auth: bool = True,
         extra_headers: dict[str, str] | None = None,
+        base_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         base = (base_url or self.api_base).rstrip("/")
         url = f"{base}/{path.lstrip('/')}"
-        headers = self.build_headers(include_auth=include_auth)
+        headers = dict(base_headers) if base_headers is not None else self.build_headers(include_auth=include_auth)
         if extra_headers:
             headers.update(extra_headers)
         requester = self._http_requester or self._default_http_request
@@ -1441,9 +1518,10 @@ class MihoyoStarRailCloudHttpClient:
         Mirrors live ``sr.mihoyo.com/cloud`` page reload:
         1. Read ``.mihoyo.com`` cookies (passport session + ``_MHYUUID`` + ``DEVICEFP``).
         2. ``POST https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame``
-           with ``x-rpc-app_id: "c90mr1bwo2rk"`` and ``x-rpc-device_id: _MHYUUID``.
-        3. Exchange via ``POST /combo/granter/login/v2/login`` (signed with ``combo-web`` ``app_key``),
-           falling back to ``POST /combo/granter/login/webLogin`` when the session is cookie-only.
+           with ``x-rpc-app_id: "c90mr1bwo2rk"``, ``x-rpc-client_type: "22"``, ``x-rpc-device_id: _MHYUUID``.
+        3. Exchange via ``POST /combo/granter/login/webLogin`` first (matching live ``combo-web`` ``Dn()``),
+           falling back to ``POST /combo/granter/login/v2/login`` (signed with ``combo-web`` ``app_key``)
+           when ``webLogin`` does not yield a ``combo_token`` and ``(aid, token)`` are available.
         """
         eff_cookies: dict[str, str]
         if cookies is not None:
@@ -1463,18 +1541,7 @@ class MihoyoStarRailCloudHttpClient:
             self.device_fp = eff_cookies["DEVICEFP"]
 
         cookie_header = format_cookie_header(eff_cookies)
-        verify_headers: dict[str, str] = {
-            "Cookie": cookie_header,
-            "Origin": "https://sr.mihoyo.com",
-            "Referer": "https://sr.mihoyo.com/",
-            "x-rpc-app_id": self.passport_app_id,
-            "x-rpc-device_id": self.device_id,
-            "x-rpc-game_biz": self.game_biz,
-            "x-rpc-client_type": self.client_type,
-            "x-rpc-device_os": self.sys_version,
-        }
-        if self.device_fp:
-            verify_headers["x-rpc-device_fp"] = self.device_fp
+        verify_headers = self._build_passport_headers(cookie_header=cookie_header)
 
         verify_data = self._api_call(
             "POST",
@@ -1482,7 +1549,7 @@ class MihoyoStarRailCloudHttpClient:
             body={},
             base_url=self.passport_api_base,
             include_auth=False,
-            extra_headers=verify_headers,
+            base_headers=verify_headers,
         )
 
         # Merge any Set-Cookie tokens issued by webVerifyForGame
@@ -1513,62 +1580,39 @@ class MihoyoStarRailCloudHttpClient:
         if not token_str:
             token_str = str(verify_data.get("game_token") or verify_data.get("stoken") or "").strip()
 
-        combo_headers: dict[str, str] = {
-            "Cookie": cookie_header,
-            "x-rpc-device_id": self.device_id,
-            "x-rpc-game_biz": self.game_biz,
-            "x-rpc-client_type": self.client_type,
-            "x-rpc-channel_id": self.channel_id,
-            "x-rpc-device_os": self.sys_version,
-        }
-        if self.device_fp:
-            combo_headers["x-rpc-device_fp"] = self.device_fp
+        combo_headers = self._build_combo_headers(cookie_header=cookie_header)
 
         combo_res: dict[str, Any] = {}
-        if aid and token_str:
-            data_json = json.dumps({"uid": aid, "token": token_str, "guest": False}, separators=(",", ":"))
-            sign_fields = {
-                "app_id": self.app_id,
-                "channel_id": self.channel_id,
-                "data": data_json,
-                "device": self.device_id,
-            }
-            v2_body = {
-                **sign_fields,
-                "sign": sign_mihoyo_hmac(sign_fields, app_key=self.combo_app_key),
-            }
-            try:
-                combo_res = self._api_call(
-                    "POST",
-                    "/combo/granter/login/v2/login",
-                    body=v2_body,
-                    base_url=self.sdk_base,
-                    include_auth=False,
-                    extra_headers=combo_headers,
-                )
-            except MihoyoCloudApiError as exc:
-                logger.debug(
-                    "combo/granter/login/v2/login failed during cookie bootstrap (retcode=%s); "
-                    "falling back to combo/granter/login/webLogin",
-                    exc.retcode,
-                )
-                combo_res = self._api_call(
-                    "POST",
-                    "/combo/granter/login/webLogin",
-                    body={"app_id": int(self.app_id), "channel_id": int(self.channel_id)},
-                    base_url=self.sdk_base,
-                    include_auth=False,
-                    extra_headers=combo_headers,
-                )
-        else:
+        web_login_error: MihoyoCloudApiError | None = None
+        try:
             combo_res = self._api_call(
                 "POST",
                 "/combo/granter/login/webLogin",
                 body={"app_id": int(self.app_id), "channel_id": int(self.channel_id)},
                 base_url=self.sdk_base,
                 include_auth=False,
-                extra_headers=combo_headers,
+                base_headers=combo_headers,
             )
+        except MihoyoCloudApiError as exc:
+            web_login_error = exc
+            logger.debug(
+                "combo/granter/login/webLogin failed during cookie bootstrap (retcode=%s); "
+                "checking fallback to combo/granter/login/v2/login",
+                exc.retcode,
+            )
+
+        if (not combo_res.get("combo_token") or not combo_res.get("open_id")) and aid and token_str:
+            v2_body = self._build_combo_v2_login_body(uid=aid, token=token_str)
+            combo_res = self._api_call(
+                "POST",
+                "/combo/granter/login/v2/login",
+                body=v2_body,
+                base_url=self.sdk_base,
+                include_auth=False,
+                base_headers=combo_headers,
+            )
+        elif web_login_error is not None and (not combo_res.get("combo_token") or not combo_res.get("open_id")):
+            raise web_login_error
 
         if not combo_res.get("combo_token") or not combo_res.get("open_id"):
             return {}
@@ -1607,17 +1651,25 @@ class MihoyoStarRailCloudHttpClient:
 
     def get_nodes_info(
         self,
-        nodes: list[dict[str, Any]] | None = None,
+        nodes: str | dict[str, Any] | None = None,
         *,
         speed_client_type: int = DEFAULT_SR_SPEED_CLIENT_TYPE,
     ) -> list[dict[str, Any]]:
-        """``POST /dispatcher/api/getNodesInfo`` (live ``mod 26975`` uses ``speed_client_type=7`` for Web)."""
+        """``POST /dispatcher/api/getNodesInfo`` (live ``mod 50757`` sends ``node`` as ``""`` or JSON ping string)."""
+        if nodes is None:
+            node_str = ""
+        elif isinstance(nodes, str):
+            node_str = nodes
+        elif isinstance(nodes, dict):
+            node_str = json.dumps(nodes, ensure_ascii=False, separators=(",", ":"))
+        else:
+            node_str = ""
         data = self._api_call(
             "POST",
             "/dispatcher/api/getNodesInfo",
             body={
                 "biz_key": self.game_biz,
-                "node": list(nodes or []),
+                "node": node_str,
                 "speed_client_type": int(speed_client_type),
             },
         )
@@ -1686,6 +1738,28 @@ class MihoyoStarRailCloudHttpClient:
             return ""
         return norm
 
+    @staticmethod
+    def _normalize_game_lang(lang: str | None) -> str:
+        """Normalize ``user_data.lang`` to live ``sr_web.js`` mod 51117 casing (e.g. ``"zh-CN"``)."""
+        raw = str(lang or "").strip()
+        if not raw:
+            return "zh-CN"
+        low = raw.lower()
+        lang_map = {
+            "zh": "zh-CN",
+            "zh-cn": "zh-CN",
+            "zh_cn": "zh-CN",
+            "zh-tw": "zh-TW",
+            "zh_tw": "zh-TW",
+            "en": "en-US",
+            "en-us": "en-US",
+            "ja": "ja-JP",
+            "ja-jp": "ja-JP",
+            "ko": "ko-KR",
+            "ko-kr": "ko-KR",
+        }
+        return lang_map.get(low, raw)
+
     def paas_dispatch(
         self,
         node_id: str,
@@ -1695,7 +1769,7 @@ class MihoyoStarRailCloudHttpClient:
         fps: int = 30,
         codec_type: int = 1,
         bit_rate: int = DEFAULT_SR_BIT_RATE,
-        lang: str = "zh-cn",
+        lang: str = "zh-CN",
         env: str = "2",
         ext_data: str = "",
         queue_type: str | int = "",
@@ -1715,7 +1789,7 @@ class MihoyoStarRailCloudHttpClient:
         except ValueError:
             width_int, height_int = 1920, 1080
 
-        norm_lang = str(lang or "zh-cn").strip().lower() or "zh-cn"
+        norm_lang = self._normalize_game_lang(lang)
         di_obj = dict(device_info) if isinstance(device_info, dict) else self._build_device_info_payload()
         di_b64 = base64.b64encode(
             json.dumps(di_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1814,7 +1888,7 @@ class MihoyoStarRailCloudHttpClient:
         resolution: str = "1920x1080",
         fps: int = 30,
         codec_type: int = 1,
-        lang: str = "zh-cn",
+        lang: str = "zh-CN",
         use_paid_time: bool = False,
         max_queue_seconds: float = 3600.0,
         poll_interval: float = 5.0,
@@ -1973,23 +2047,14 @@ class MihoyoStarRailCloudHttpClient:
 
     def qr_login_exchange(self, *, uid: str, token: str, persist: bool = True) -> dict[str, Any]:
         """Exchange confirmed QR ``(uid, token)`` for ``combo_token`` via ``combo/granter/login/v2/login``."""
-        data_json = json.dumps({"uid": str(uid), "token": str(token), "guest": False}, separators=(",", ":"))
-        sign_fields = {
-            "app_id": self.app_id,
-            "channel_id": self.channel_id,
-            "data": data_json,
-            "device": self.device_id,
-        }
-        body = {
-            **sign_fields,
-            "sign": sign_mihoyo_hmac(sign_fields, app_key=self.combo_app_key),
-        }
+        body = self._build_combo_v2_login_body(uid=str(uid), token=str(token))
         res = self._api_call(
             "POST",
             "/combo/granter/login/v2/login",
             body=body,
             base_url=self.sdk_base,
             include_auth=False,
+            base_headers=self._build_combo_headers(),
         )
         return self._apply_combo_login_response(
             res,

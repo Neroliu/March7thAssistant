@@ -45,8 +45,11 @@ from plugins.headless_server.native_stream import (
     DEFAULT_SR_APP_KEY,
     DEFAULT_SR_CG_SDK_VERSION,
     DEFAULT_SR_COMBO_APP_KEY,
+    DEFAULT_SR_COMBO_MDK_VERSION,
     DEFAULT_SR_DISPATCHER_APP_KEY,
     DEFAULT_SR_PASSPORT_APP_ID,
+    DEFAULT_SR_PASSPORT_CLIENT_TYPE,
+    DEFAULT_SR_PASSPORT_SDK_VERSION,
     DEFAULT_SR_TERMINAL_TYPE,
     MihoyoCloudApiError,
     MihoyoStarRailCloudHttpClient,
@@ -397,9 +400,10 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
 
         q_mix = parse_wallet_response_to_cloud_quota(
             {
-                "coin": {"coin_num": 300, "exchange": 10},
-                "free_time": {"free_time": 15},
-                "play_card": {"remaining_sec": 0},
+                "coin": {"coin_num": "300", "exchange": "10"},
+                "free_time": {"free_time": "15"},
+                "play_card": {"remaining_sec": "0"},
+                "status": {"status": 0},
             }
         )
         self.assertEqual(q_mix["free_minutes"], 15)
@@ -407,6 +411,31 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
         self.assertEqual(q_mix["remaining_minutes"], 45)
         self.assertTrue(q_mix["can_play"])
         self.assertFalse(q_mix["exhausted"])
+
+        # Sub-exchange coins (< exchange) yield 0 paid minutes, matching live N()
+        q_sub_exchange = parse_wallet_response_to_cloud_quota(
+            {
+                "coin": {"coin_num": "5", "exchange": "10"},
+                "free_time": {"free_time": "0"},
+                "play_card": {"remaining_sec": "0"},
+            }
+        )
+        self.assertEqual(q_sub_exchange["paid_minutes"], 0)
+        self.assertEqual(q_sub_exchange["remaining_minutes"], 0)
+        self.assertTrue(q_sub_exchange["exhausted"])
+        self.assertFalse(q_sub_exchange["can_play"])
+
+        # status.status == 4 (INSUFFICIENTCOIN) marks wallet exhausted when no play_card
+        q_insuff_status = parse_wallet_response_to_cloud_quota(
+            {
+                "coin": {"coin_num": "0", "exchange": "10"},
+                "free_time": {"free_time": "0"},
+                "play_card": {"remaining_sec": "0"},
+                "status": {"status": 4},
+            }
+        )
+        self.assertTrue(q_insuff_status["exhausted"])
+        self.assertFalse(q_insuff_status["can_play"])
 
     def test_dispatch_queued_then_success_and_ack(self):
         calls: list[tuple[str, str, dict, dict | None]] = []
@@ -430,6 +459,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 return {"retcode": 0, "data": {"status": "OK"}}
             if url.endswith("/dispatcher/api/getNodesInfo"):
                 assert body is not None and body["speed_client_type"] == 7
+                assert isinstance(body["node"], str) and body["node"] == ""
                 return {
                     "retcode": 0,
                     "data": {
@@ -468,7 +498,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 ud = json.loads(body["user_data"])
                 assert ud["dpi"] == 96
                 assert ud["w"] == 1920 and ud["h"] == 1080
-                assert ud["lang"] == "zh-cn"
+                assert ud["lang"] == "zh-CN"
                 di_obj = json.loads(base64.b64decode(ud["di"]).decode("utf-8"))
                 assert di_obj["serial_number"] == "dev-abc_oi-123"
                 expected_sign = sign_mihoyo_hmac(
@@ -670,6 +700,29 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             client.dispatch_and_wait(max_queue_seconds=0.1, poll_interval=0.05)
         self.assertEqual(left_tickets, ["tkt-timeout"])
 
+    def test_get_nodes_info_wire_type_is_string(self):
+        captured: list[dict] = []
+
+        def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+            assert body is not None
+            captured.append(body)
+            return {"retcode": 0, "data": {"result_code": "NONE", "nodes": []}}
+
+        client = MihoyoStarRailCloudHttpClient(
+            combo_token="ct-node",
+            open_id="oi-node",
+            device_id="dev-node",
+            http_requester=fake_req,
+        )
+        client.get_nodes_info()
+        client.get_nodes_info({"bandwidth": 12.5, "ping_results": [{"node_id": "n1", "rtt": 15}]})
+        client.get_nodes_info('{"bandwidth":0,"ping_results":[]}')
+        self.assertEqual(captured[0]["node"], "")
+        self.assertIsInstance(captured[0]["node"], str)
+        self.assertEqual(captured[1]["node"], '{"bandwidth":12.5,"ping_results":[{"node_id":"n1","rtt":15}]}')
+        self.assertIsInstance(captured[1]["node"], str)
+        self.assertEqual(captured[2]["node"], '{"bandwidth":0,"ping_results":[]}')
+
     def test_qr_login_helpers_and_session_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
             def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
@@ -685,11 +738,15 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                     }
                 if url.endswith("/combo/granter/login/v2/login"):
                     assert body and body["sign"]
-                    assert body["app_id"] == "8"
+                    assert body["app_id"] == 8 and type(body["app_id"]) is int
+                    assert body["channel_id"] == 1 and type(body["channel_id"]) is int
+                    assert isinstance(body["data"], str)
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
+                    assert headers["x-rpc-mdk_version"] == DEFAULT_SR_COMBO_MDK_VERSION
                     expected_qr_sign = sign_mihoyo_hmac(
                         {
-                            "app_id": body["app_id"],
-                            "channel_id": body["channel_id"],
+                            "app_id": str(body["app_id"]),
+                            "channel_id": str(body["channel_id"]),
                             "data": body["data"],
                             "device": body["device"],
                         },
@@ -793,7 +850,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             self.assertEqual(cookies["DEVICEFP"], "fp-device-8888")
             self.assertNotIn("expired_tok", cookies)
 
-    def test_bootstrap_from_browser_cookies_webverify_to_v2_login(self):
+    def test_bootstrap_from_browser_cookies_weblogin_first_then_v2_login_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             prof = Path(tmp) / "browser-acc"
             enc_cookie = encrypt_chromium_v10_cookie("v2_sess_abc", host_key=".mihoyo.com", include_host_hash=True)
@@ -813,6 +870,9 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 seen_calls.append((method, url, headers, body))
                 if url == "https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame":
                     assert headers["x-rpc-app_id"] == DEFAULT_SR_PASSPORT_APP_ID
+                    assert headers["x-rpc-app_version"] == ""
+                    assert headers["x-rpc-sdk_version"] == DEFAULT_SR_PASSPORT_SDK_VERSION
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
                     assert headers["x-rpc-device_id"] == "mhy-dev-uuid-42"
                     assert headers["x-rpc-device_fp"] == "mhy-fp-42"
                     assert "cookie_token_v2=v2_sess_abc" in headers["Cookie"]
@@ -823,11 +883,21 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                             "token": {"token_type": 1, "token": "game_stoken_xyz"},
                         },
                     }
+                if url == "https://hkrpg-sdk.mihoyo.com/hkrpg_cn/combo/granter/login/webLogin":
+                    assert body == {"app_id": 8, "channel_id": 1}
+                    assert type(body["app_id"]) is int and type(body["channel_id"]) is int
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
+                    assert headers["x-rpc-mdk_version"] == DEFAULT_SR_COMBO_MDK_VERSION
+                    # Simulate webLogin rejecting so v2/login fallback is exercised
+                    return {"retcode": -100, "message": "cookie login unavailable"}
                 if url == "https://hkrpg-sdk.mihoyo.com/hkrpg_cn/combo/granter/login/v2/login":
                     assert body is not None
-                    assert body["app_id"] == "8"
-                    assert body["channel_id"] == "1"
+                    assert body["app_id"] == 8 and type(body["app_id"]) is int
+                    assert body["channel_id"] == 1 and type(body["channel_id"]) is int
                     assert body["device"] == "mhy-dev-uuid-42"
+                    assert isinstance(body["data"], str)
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
+                    assert headers["x-rpc-mdk_version"] == DEFAULT_SR_COMBO_MDK_VERSION
                     assert json.loads(body["data"]) == {
                         "uid": "778899",
                         "token": "game_stoken_xyz",
@@ -868,7 +938,15 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             self.assertEqual(client.device_id, "mhy-dev-uuid-42")
             self.assertEqual(client.combo_login_result["data"], '{"guest":false}')
             self.assertEqual(client.combo_login_result["combo_id"], "cid-1")
-            self.assertEqual(len(seen_calls), 2)
+            # webVerifyForGame -> webLogin (first) -> v2/login (fallback)
+            self.assertEqual(
+                [u for _, u, _, _ in seen_calls],
+                [
+                    "https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame",
+                    "https://hkrpg-sdk.mihoyo.com/hkrpg_cn/combo/granter/login/webLogin",
+                    "https://hkrpg-sdk.mihoyo.com/hkrpg_cn/combo/granter/login/v2/login",
+                ],
+            )
 
             # Session persisted to native_session.json for fast reuse
             reloaded = load_native_session(profile_root=tmp, account_tag="browser-acc")
@@ -876,7 +954,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             self.assertEqual(reloaded["open_id"], "778899")
             self.assertEqual(reloaded["device_id"], "mhy-dev-uuid-42")
 
-    def test_bootstrap_falls_back_to_combo_web_login_when_cookie_only(self):
+    def test_bootstrap_uses_combo_web_login_first_when_cookie_session_succeeds(self):
         with tempfile.TemporaryDirectory() as tmp:
             prof = Path(tmp) / "web-only-acc"
             self._create_chromium_cookies_db(
@@ -891,9 +969,15 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
                 urls.append(url)
                 if url.endswith("/webVerifyForGame"):
-                    return {"retcode": 0, "data": {"user_info": {"aid": "445566"}}}
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
+                    assert headers["x-rpc-app_version"] == ""
+                    assert headers["x-rpc-sdk_version"] == DEFAULT_SR_PASSPORT_SDK_VERSION
+                    return {"retcode": 0, "data": {"user_info": {"aid": "445566"}, "token": {"token": "unused_stoken"}}}
                 if url.endswith("/combo/granter/login/webLogin"):
                     assert body == {"app_id": 8, "channel_id": 1}
+                    assert type(body["app_id"]) is int and type(body["channel_id"]) is int
+                    assert headers["x-rpc-client_type"] == DEFAULT_SR_PASSPORT_CLIENT_TYPE
+                    assert headers["x-rpc-mdk_version"] == DEFAULT_SR_COMBO_MDK_VERSION
                     assert "cookie_token_v2=ct_cookie_only" in headers["Cookie"]
                     return {
                         "retcode": 0,
@@ -941,7 +1025,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                         "retcode": 0,
                         "data": {"user_info": {"aid": "3344"}, "token": {"token": "tok_new"}},
                     }
-                if url.endswith("/combo/granter/login/v2/login"):
+                if url.endswith("/combo/granter/login/webLogin"):
                     return {"retcode": 0, "data": {"open_id": "3344", "combo_token": "refreshed_ct"}}
                 if url.endswith("/wallet/wallet/get"):
                     return {"retcode": 0, "data": {"free_time": {"free_time": 10}, "play_card": {"remaining_sec": 0}}}
@@ -1479,7 +1563,7 @@ class TestHooksSettingsAndRuntimeNativeMode(unittest.TestCase):
                             "retcode": 0,
                             "data": {"user_info": {"aid": "889900"}, "token": {"token": "gt_hook"}},
                         }
-                    if url.endswith("/combo/granter/login/v2/login"):
+                    if url.endswith("/combo/granter/login/webLogin"):
                         return {
                             "retcode": 0,
                             "data": {

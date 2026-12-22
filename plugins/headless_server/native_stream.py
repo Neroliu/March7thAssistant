@@ -18,13 +18,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.cookies
 import io
 import json
 import logging
 import math
 import os
 import re
+import shutil
+import sqlite3
 import struct
+import tempfile
 import threading
 import time
 import urllib.error
@@ -59,15 +63,30 @@ logger = logging.getLogger("headless_server.native_stream")
 
 DEFAULT_SR_API_BASE = "https://cg-hkrpg-api.mihoyo.com/hkrpg_cn/cg"
 DEFAULT_SR_SDK_BASE = "https://hkrpg-sdk.mihoyo.com/hkrpg_cn"
-DEFAULT_SR_APP_KEY = "1fbf60a3582bf2ed05810954ee2349b9"
+DEFAULT_SR_PASSPORT_API_BASE = "https://passport-api.mihoyo.com"
+DEFAULT_SR_PASSPORT_APP_ID = "c90mr1bwo2rk"
+DEFAULT_SR_DISPATCHER_APP_KEY = "1fbf60a3582bf2ed05810954ee2349b9"
+DEFAULT_SR_COMBO_APP_KEY = "4650f3a396d34d576c3d65df26415394"
+# Backward-compatible alias for dispatcher appEnv.appKey
+DEFAULT_SR_APP_KEY = DEFAULT_SR_DISPATCHER_APP_KEY
 DEFAULT_SR_GAME_BIZ = "hkrpg_cn"
 DEFAULT_SR_OP_BIZ = "clgm_hkrpg-cn"
-DEFAULT_SR_APP_ID = "11"
+DEFAULT_SR_APP_ID = "8"
 DEFAULT_SR_CHANNEL_ID = "1"
 DEFAULT_SR_CLIENT_TYPE = "16"
 DEFAULT_SR_APP_VERSION = "4.7.0"
-DEFAULT_SR_SYS_VERSION = "Linux"
+DEFAULT_SR_SYS_VERSION = "Windows 10"
+DEFAULT_SR_CPS = "pc_mihoyo"
 DEFAULT_SR_VENDOR_ID = "2"
+DEFAULT_SR_CG_SDK_VERSION = "6.2.0.25"
+DEFAULT_SR_TERMINAL_TYPE = 16
+DEFAULT_SR_BIT_RATE = 5120000
+DEFAULT_SR_NET_STATE = 4
+DEFAULT_SR_SPEED_CLIENT_TYPE = 7
+DEFAULT_SR_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 # cgm-webrtc binary frame magic: "CGMF" (0x43 0x47 0x4D 0x46)
 CGMF_MAGIC_BE = b"CGMF"
@@ -201,7 +220,7 @@ def _stringify_sign_value(value: Any) -> str:
     return str(value)
 
 
-def sign_mihoyo_hmac(params: dict[str, Any], app_key: str = DEFAULT_SR_APP_KEY) -> str:
+def sign_mihoyo_hmac(params: dict[str, Any], app_key: str = DEFAULT_SR_DISPATCHER_APP_KEY) -> str:
     """Compute miHoYo Cloud HMAC-SHA256 lowercase hex signature over sorted ``k=v&...``."""
     canonical = "&".join(f"{k}={_stringify_sign_value(params[k])}" for k in sorted(params.keys()))
     return hmac.new(app_key.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -209,14 +228,18 @@ def sign_mihoyo_hmac(params: dict[str, Any], app_key: str = DEFAULT_SR_APP_KEY) 
 
 def build_combo_token_header(
     *,
-    app_id: str,
-    channel_id: str,
+    app_id: str = DEFAULT_SR_APP_ID,
+    channel_id: str = DEFAULT_SR_CHANNEL_ID,
     open_id: str,
     combo_token: str,
-    app_key: str = DEFAULT_SR_APP_KEY,
+    app_key: str = DEFAULT_SR_COMBO_APP_KEY,
     game_biz: str = DEFAULT_SR_GAME_BIZ,
 ) -> str:
-    """Build signed ``x-rpc-combo_token`` header value: ``ai=...;ci=...;oi=...;ct=...;si=...;bi=...``."""
+    """Build signed ``x-rpc-combo_token`` header value: ``ai=...;ci=...;oi=...;ct=...;si=...;bi=...``.
+
+    Live ``web.js`` (mod 82236) signs ``x-rpc-combo_token`` with ``combo-web`` ``app_key``
+    (``DEFAULT_SR_COMBO_APP_KEY``), NOT the dispatcher ``appEnv.appKey``.
+    """
     sign_fields = {
         "app_id": str(app_id),
         "channel_id": str(channel_id),
@@ -316,6 +339,14 @@ class SdkStartGameParams:
         self,
         *,
         combo_login_result: dict[str, Any] | None = None,
+        aid: str = "",
+        sdk_version: str = DEFAULT_SR_CG_SDK_VERSION,
+        terminal_type: int = DEFAULT_SR_TERMINAL_TYPE,
+        device_id: str = "",
+        app_id: str = "",
+        channel_id: str = "",
+        open_id: str = "",
+        combo_token: str = "",
         auto_accept_agreement: bool = True,
     ) -> dict[str, Any]:
         """Serialize into the exact ``mihoyo`` section expected by ``cgm-webrtc`` ``POST /api/sessions``."""
@@ -328,17 +359,39 @@ class SdkStartGameParams:
         ctrl_url = self.game_control_channel_url or (
             self.additional_game_control_channel_urls[0] if self.additional_game_control_channel_urls else ""
         )
-        return {
+        combo_dict = dict(combo_login_result) if isinstance(combo_login_result, dict) else {}
+        eff_open_id = str(open_id or combo_dict.get("open_id") or "")
+        eff_aid = str(aid or combo_dict.get("aid") or eff_open_id or "")
+        eff_device_id = str(device_id or combo_dict.get("device_id") or "")
+        eff_app_id = str(app_id or combo_dict.get("app_id") or "")
+        eff_channel_id = str(channel_id or combo_dict.get("channel_id") or "")
+        eff_combo_token = str(combo_token or combo_dict.get("combo_token") or "")
+
+        payload: dict[str, Any] = {
             "ws_url": ws_url,
             "game_token": self.game_token,
+            "aid": eff_aid,
+            "sdk_version": str(sdk_version or DEFAULT_SR_CG_SDK_VERSION),
+            "terminal_type": int(terminal_type if terminal_type is not None else DEFAULT_SR_TERMINAL_TYPE),
             "sid": self.sid,
             "pod_id": self.pod_id,
             "game_svr_addr": svr_addr,
             "rtc_udp_port": int(self.rtc_udp_port),
             "control_channel_url": ctrl_url,
-            "combo_login_result": dict(combo_login_result) if isinstance(combo_login_result, dict) else {},
+            "combo_login_result": combo_dict,
             "auto_accept_agreement": bool(auto_accept_agreement),
         }
+        if eff_device_id:
+            payload["device_id"] = eff_device_id
+        if eff_app_id:
+            payload["app_id"] = eff_app_id
+        if eff_channel_id:
+            payload["channel_id"] = eff_channel_id
+        if eff_open_id:
+            payload["open_id"] = eff_open_id
+        if eff_combo_token:
+            payload["combo_token"] = eff_combo_token
+        return payload
 
 
 def decode_sdk_start_game_params(raw: bytes | bytearray | str) -> SdkStartGameParams:
@@ -572,11 +625,412 @@ def parse_wallet_response_to_cloud_quota(wallet_data: dict[str, Any] | None) -> 
     }
 
 
+# ── Chromium Default/Cookies SQLite Reader & Linux v10 AES-128-CBC ──────────
+
+_AES_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+
+_AES_INV_SBOX = (
+    0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
+    0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
+    0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
+    0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2, 0x76, 0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25,
+    0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xD4, 0xA4, 0x5C, 0xCC, 0x5D, 0x65, 0xB6, 0x92,
+    0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA, 0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D, 0x84,
+    0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A, 0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06,
+    0xD0, 0x2C, 0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02, 0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B,
+    0x3A, 0x91, 0x11, 0x41, 0x4F, 0x67, 0xDC, 0xEA, 0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73,
+    0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85, 0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E,
+    0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89, 0x6F, 0xB7, 0x62, 0x0E, 0xAA, 0x18, 0xBE, 0x1B,
+    0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20, 0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD, 0x5A, 0xF4,
+    0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31, 0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F,
+    0x60, 0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D, 0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF,
+    0xA0, 0xE0, 0x3B, 0x4D, 0xAE, 0x2A, 0xF5, 0xB0, 0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6, 0x26, 0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D,
+)
+
+_AES_RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _gf_mul(a: int, b: int) -> int:
+    res = 0
+    while b:
+        if b & 1:
+            res ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return res
+
+
+def _aes128_expand_key(key: bytes) -> list[list[int]]:
+    if len(key) != 16:
+        raise ValueError(f"AES-128 key must be 16 bytes, got {len(key)}")
+    rk = list(key)
+    for r in range(1, 11):
+        t = [rk[-4], rk[-3], rk[-2], rk[-1]]
+        t = [_AES_SBOX[t[1]] ^ _AES_RCON[r], _AES_SBOX[t[2]], _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        for i in range(4):
+            rk.append(rk[-16] ^ t[i])
+        for _ in range(3):
+            for _j in range(4):
+                rk.append(rk[-16] ^ rk[-4])
+    return [rk[i : i + 16] for i in range(0, 176, 16)]
+
+
+def _aes128_encrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
+    s = [block[i] ^ round_keys[0][i] for i in range(16)]
+    for rnd in range(1, 11):
+        s = [_AES_SBOX[b] for b in s]
+        # ShiftRows (column-major state)
+        s = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
+        if rnd < 10:
+            out = [0] * 16
+            for c in range(4):
+                i = c * 4
+                a0, a1, a2, a3 = s[i], s[i + 1], s[i + 2], s[i + 3]
+                out[i] = _gf_mul(a0, 2) ^ _gf_mul(a1, 3) ^ a2 ^ a3
+                out[i + 1] = a0 ^ _gf_mul(a1, 2) ^ _gf_mul(a2, 3) ^ a3
+                out[i + 2] = a0 ^ a1 ^ _gf_mul(a2, 2) ^ _gf_mul(a3, 3)
+                out[i + 3] = _gf_mul(a0, 3) ^ a1 ^ a2 ^ _gf_mul(a3, 2)
+            s = out
+        rk = round_keys[rnd]
+        s = [s[i] ^ rk[i] for i in range(16)]
+    return bytes(s)
+
+
+def _aes128_decrypt_block(block: bytes, round_keys: list[list[int]]) -> bytes:
+    s = [block[i] ^ round_keys[10][i] for i in range(16)]
+    for rnd in range(9, -1, -1):
+        # InvShiftRows (column-major state)
+        s = [
+            s[0], s[13], s[10], s[7],
+            s[4], s[1], s[14], s[11],
+            s[8], s[5], s[2], s[15],
+            s[12], s[9], s[6], s[3],
+        ]
+        s = [_AES_INV_SBOX[b] for b in s]
+        rk = round_keys[rnd]
+        s = [s[i] ^ rk[i] for i in range(16)]
+        if rnd > 0:
+            out = [0] * 16
+            for c in range(4):
+                i = c * 4
+                a0, a1, a2, a3 = s[i], s[i + 1], s[i + 2], s[i + 3]
+                out[i] = _gf_mul(a0, 14) ^ _gf_mul(a1, 11) ^ _gf_mul(a2, 13) ^ _gf_mul(a3, 9)
+                out[i + 1] = _gf_mul(a0, 9) ^ _gf_mul(a1, 14) ^ _gf_mul(a2, 11) ^ _gf_mul(a3, 13)
+                out[i + 2] = _gf_mul(a0, 13) ^ _gf_mul(a1, 9) ^ _gf_mul(a2, 14) ^ _gf_mul(a3, 11)
+                out[i + 3] = _gf_mul(a0, 11) ^ _gf_mul(a1, 13) ^ _gf_mul(a2, 9) ^ _gf_mul(a3, 14)
+            s = out
+    return bytes(s)
+
+
+def _aes128_cbc_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    """AES-128-CBC encrypt with PKCS#7 padding (uses C crypto if installed, pure-Python fallback)."""
+    pad_len = 16 - (len(plaintext) % 16)
+    padded = plaintext + bytes([pad_len]) * pad_len
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        return enc.update(padded) + enc.finalize()
+    except Exception:
+        pass
+    try:
+        from Crypto.Cipher import AES  # type: ignore[import-not-found]
+
+        return AES.new(key, AES.MODE_CBC, iv).encrypt(padded)
+    except Exception:
+        pass
+    rks = _aes128_expand_key(key)
+    out = bytearray()
+    prev = iv
+    for offset in range(0, len(padded), 16):
+        blk = bytes(padded[offset + i] ^ prev[i] for i in range(16))
+        ct = _aes128_encrypt_block(blk, rks)
+        out.extend(ct)
+        prev = ct
+    return bytes(out)
+
+
+def _aes128_cbc_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
+    """AES-128-CBC decrypt with PKCS#7 unpadding (uses C crypto if installed, pure-Python fallback)."""
+    if not ciphertext or (len(ciphertext) % 16) != 0:
+        raise ValueError(f"Invalid AES-CBC ciphertext length: {len(ciphertext)}")
+    decrypted: bytes | None = None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        decrypted = dec.update(ciphertext) + dec.finalize()
+    except Exception:
+        decrypted = None
+    if decrypted is None:
+        try:
+            from Crypto.Cipher import AES  # type: ignore[import-not-found]
+
+            decrypted = AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
+        except Exception:
+            decrypted = None
+    if decrypted is None:
+        rks = _aes128_expand_key(key)
+        out = bytearray()
+        prev = iv
+        for offset in range(0, len(ciphertext), 16):
+            ct = ciphertext[offset : offset + 16]
+            pt = _aes128_decrypt_block(ct, rks)
+            out.extend(pt[i] ^ prev[i] for i in range(16))
+            prev = ct
+        decrypted = bytes(out)
+    pad_len = decrypted[-1]
+    if pad_len < 1 or pad_len > 16 or decrypted[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("Invalid PKCS#7 padding in decrypted Chromium cookie")
+    return decrypted[:-pad_len]
+
+
+def encrypt_chromium_v10_cookie(
+    value: str,
+    *,
+    host_key: str = "",
+    include_host_hash: bool = False,
+    password: bytes = b"peanuts",
+) -> bytes:
+    """Encrypt a cookie value in Linux Chromium ``v10`` AES-128-CBC format (helper for tests & tools)."""
+    key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1, 16)
+    iv = b" " * 16
+    raw = value.encode("utf-8")
+    if include_host_hash and host_key:
+        raw = hashlib.sha256(host_key.encode("utf-8")).digest() + raw
+    return b"v10" + _aes128_cbc_encrypt(key, iv, raw)
+
+
+def decrypt_chromium_cookie_value(
+    encrypted_value: bytes | bytearray | memoryview | str | None,
+    *,
+    host_key: str = "",
+    password: bytes = b"peanuts",
+) -> str:
+    """Decrypt a Linux Chromium ``v10`` (or plaintext) cookie value from ``Default/Cookies``.
+
+    Supports:
+    - Linux Chromium ``v10`` (and ``v11`` basic-store fallback) AES-128-CBC with
+      PBKDF2-HMAC-SHA1(``"peanuts"``, ``"saltysalt"``, 1 iteration, 16 bytes) and IV ``b" " * 16``.
+    - Chromium 130+ (DB version >= 24) 32-byte ``SHA256(host_key)`` prefix stripping.
+    - Plaintext UTF-8 cookie bytes.
+    """
+    if encrypted_value is None:
+        return ""
+    if isinstance(encrypted_value, str):
+        return encrypted_value
+    raw = bytes(encrypted_value)
+    if not raw:
+        return ""
+    prefix = raw[:3]
+    if prefix in (b"v10", b"v11"):
+        ciphertext = raw[3:]
+        if not ciphertext or (len(ciphertext) % 16) != 0:
+            return ""
+        key = hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1, 16)
+        iv = b" " * 16
+        try:
+            plain = _aes128_cbc_decrypt(key, iv, ciphertext)
+        except Exception:
+            return ""
+        if host_key and len(plain) >= 32:
+            host_digest = hashlib.sha256(host_key.encode("utf-8")).digest()
+            if plain[:32] == host_digest:
+                plain = plain[32:]
+        try:
+            return plain.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+    if prefix == b"v20":
+        return ""
+    try:
+        decoded = raw.decode("utf-8")
+        if any(ord(ch) < 32 and ch not in ("\t",) for ch in decoded):
+            return ""
+        return decoded
+    except UnicodeDecodeError:
+        return ""
+
+
+_MIHOYO_COOKIE_HOSTS = frozenset(
+    {
+        "mihoyo.com",
+        "passport-api.mihoyo.com",
+        "hkrpg-sdk.mihoyo.com",
+        "sr.mihoyo.com",
+        "cg-hkrpg-api.mihoyo.com",
+    }
+)
+
+_MIHOYO_PASSPORT_SESSION_COOKIE_NAMES = frozenset(
+    {
+        "cookie_token_v2",
+        "cookie_token",
+        "ltoken_v2",
+        "ltoken",
+        "stoken",
+        "stoken_v2",
+        "account_id_v2",
+        "account_id",
+        "ltuid_v2",
+        "ltuid",
+        "account_mid_v2",
+        "ltmid_v2",
+        "login_ticket",
+    }
+)
+
+
+def _has_passport_session_cookies(cookies: dict[str, str]) -> bool:
+    return any(bool(cookies.get(name)) for name in _MIHOYO_PASSPORT_SESSION_COOKIE_NAMES)
+
+
+def format_cookie_header(cookies: dict[str, str]) -> str:
+    """Serialize a cookie dict into an HTTP ``Cookie`` header string."""
+    return "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v)
+
+
+def _resolve_chromium_cookies_db(profile_dir: str | Path) -> Path | None:
+    base = Path(profile_dir).expanduser()
+    for candidate in (base / "Default" / "Cookies", base / "Default" / "Network" / "Cookies", base / "Cookies"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _cookie_host_priority(host_key: str) -> int:
+    norm = (host_key or "").strip().lower().lstrip(".")
+    if norm == "passport-api.mihoyo.com":
+        return 3
+    if norm == "mihoyo.com":
+        return 2
+    if norm in ("hkrpg-sdk.mihoyo.com", "sr.mihoyo.com", "cg-hkrpg-api.mihoyo.com"):
+        return 1
+    return 0
+
+
+def read_chromium_mihoyo_cookies(
+    profile_dir: str | Path,
+    *,
+    password: bytes = b"peanuts",
+) -> dict[str, str]:
+    """Read ``.mihoyo.com`` cookies from Chromium's ``Default/Cookies`` SQLite DB.
+
+    Copies the DB (and WAL/SHM sidecars if present) to a temp directory so a running
+    Chromium browser locking ``Default/Cookies`` does not block reads.
+    """
+    db_path = _resolve_chromium_cookies_db(profile_dir)
+    if db_path is None:
+        return {}
+
+    now_unix = time.time()
+    # Chrome epoch: microseconds since 1601-01-01 00:00:00 UTC
+    chrome_epoch_offset = 11644473600.0
+    cookies: dict[str, str] = {}
+    priorities: dict[str, tuple[int, int]] = {}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="m7a_cookies_") as tmp_dir:
+            tmp_db = Path(tmp_dir) / "Cookies"
+            shutil.copy2(db_path, tmp_db)
+            for suffix in ("-wal", "-shm"):
+                sidecar = db_path.parent / (db_path.name + suffix)
+                if sidecar.is_file():
+                    try:
+                        shutil.copy2(sidecar, Path(tmp_dir) / (tmp_db.name + suffix))
+                    except OSError:
+                        pass
+
+            conn = sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)
+            try:
+                cur = conn.cursor()
+                cols = {row[1] for row in cur.execute("PRAGMA table_info(cookies)").fetchall()}
+                if "name" not in cols or "host_key" not in cols:
+                    return {}
+                has_value = "value" in cols
+                has_enc = "encrypted_value" in cols
+                has_expires = "expires_utc" in cols
+                has_last_access = "last_access_utc" in cols
+
+                select_cols = [
+                    "host_key",
+                    "name",
+                    "value" if has_value else "''",
+                    "encrypted_value" if has_enc else "X''",
+                    "expires_utc" if has_expires else "0",
+                    "last_access_utc" if has_last_access else "0",
+                ]
+                sql = (
+                    f"SELECT {', '.join(select_cols)} FROM cookies "
+                    "WHERE host_key = 'mihoyo.com' OR host_key = '.mihoyo.com' OR host_key LIKE '%.mihoyo.com'"
+                )
+                for host_key, name, plain_val, enc_val, expires_utc, last_access_utc in cur.execute(sql).fetchall():
+                    host_str = str(host_key or "").strip()
+                    norm_host = host_str.lower().lstrip(".")
+                    if norm_host not in _MIHOYO_COOKIE_HOSTS:
+                        continue
+                    name_str = str(name or "").strip()
+                    if not name_str:
+                        continue
+                    if expires_utc:
+                        try:
+                            exp_unix = (int(expires_utc) / 1_000_000.0) - chrome_epoch_offset
+                            if exp_unix < now_unix:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+
+                    val = str(plain_val or "")
+                    if not val and enc_val:
+                        val = decrypt_chromium_cookie_value(enc_val, host_key=host_str, password=password)
+                    if not val:
+                        continue
+
+                    rank = (_cookie_host_priority(host_str), int(last_access_utc or 0))
+                    prev_rank = priorities.get(name_str)
+                    if prev_rank is None or rank >= prev_rank:
+                        cookies[name_str] = val
+                        priorities[name_str] = rank
+            finally:
+                conn.close()
+    except Exception as exc:
+        logger.debug("Failed reading Chromium Cookies DB %s: %s", db_path, exc)
+        return {}
+
+    return cookies
+
+
 # ── Persisted Account Session Store ─────────────────────────────────────────
 
 
 def _scan_chromium_profile_for_combo_session(profile_dir: Path) -> dict[str, Any]:
-    """Best-effort stdlib scan of Chromium Local Storage LevelDB files for combo_login_result."""
+    """Legacy best-effort stdlib scan of Chromium Local Storage LevelDB files for combo_login_result."""
     ldb_dir = profile_dir / "Default" / "Local Storage" / "leveldb"
     if not ldb_dir.is_dir():
         return {}
@@ -616,6 +1070,7 @@ def load_native_session(
     """Load persisted miHoYo Cloud credentials from session JSON, env, or Chromium profile."""
     session: dict[str, Any] = {}
     eff_tag = sanitize_account_tag(account_tag)
+    prof_dir: Path | None = None
 
     file_candidates: list[Path] = []
     if session_file:
@@ -641,16 +1096,26 @@ def load_native_session(
     # Unwrap nested combo_login_result / loginRes if top-level keys are absent
     nested = session.get("combo_login_result") or session.get("loginRes")
     if isinstance(nested, dict):
-        for k in ("combo_token", "open_id", "app_id", "channel_id", "device_id"):
+        for k in ("combo_token", "open_id", "app_id", "channel_id", "device_id", "aid", "channel_token"):
             if not session.get(k) and nested.get(k):
                 session[k] = str(nested[k])
 
-    # Fallback: scan Chromium Local Storage in the same account profile dir
-    if (not session.get("combo_token") or not session.get("open_id")) and profile_root:
-        root = Path(profile_root).expanduser()
-        if not root.is_absolute():
-            root = (Path.cwd() / root).resolve()
-        scanned = _scan_chromium_profile_for_combo_session(root / eff_tag)
+    # Read _MHYUUID / DEVICEFP from Chromium Default/Cookies if present
+    if prof_dir is not None:
+        chrome_cookies = read_chromium_mihoyo_cookies(prof_dir)
+        if chrome_cookies:
+            if not session.get("device_id") and chrome_cookies.get("_MHYUUID"):
+                session["device_id"] = chrome_cookies["_MHYUUID"]
+            if not session.get("device_fp") and chrome_cookies.get("DEVICEFP"):
+                session["device_fp"] = chrome_cookies["DEVICEFP"]
+            if not session.get("aid"):
+                cookie_aid = chrome_cookies.get("account_id_v2") or chrome_cookies.get("account_id") or chrome_cookies.get("ltuid_v2") or chrome_cookies.get("ltuid")
+                if cookie_aid:
+                    session["aid"] = str(cookie_aid)
+
+    # Legacy fallback: scan Chromium Local Storage in the same account profile dir
+    if (not session.get("combo_token") or not session.get("open_id")) and prof_dir is not None:
+        scanned = _scan_chromium_profile_for_combo_session(prof_dir)
         if scanned:
             for k, v in scanned.items():
                 if not session.get(k):
@@ -672,12 +1137,15 @@ def load_native_session(
     session.setdefault("channel_id", DEFAULT_SR_CHANNEL_ID)
     if not session.get("device_id"):
         session["device_id"] = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"m7a-cloud-{eff_tag}"))
+    if not session.get("aid") and session.get("open_id"):
+        session["aid"] = str(session["open_id"])
     if not isinstance(session.get("combo_login_result"), dict):
         session["combo_login_result"] = {
             "app_id": str(session["app_id"]),
             "channel_id": str(session["channel_id"]),
             "open_id": str(session.get("open_id") or ""),
             "combo_token": str(session.get("combo_token") or ""),
+            "device_id": str(session.get("device_id") or ""),
         }
     return session
 
@@ -718,14 +1186,22 @@ class MihoyoStarRailCloudHttpClient:
         *,
         combo_token: str = "",
         open_id: str = "",
+        aid: str = "",
         device_id: str = "",
-        app_id: str = DEFAULT_SR_APP_ID,
-        channel_id: str = DEFAULT_SR_CHANNEL_ID,
-        app_key: str = DEFAULT_SR_APP_KEY,
+        device_fp: str = "",
+        app_id: str | None = None,
+        channel_id: str | None = None,
+        app_key: str = DEFAULT_SR_DISPATCHER_APP_KEY,
+        combo_app_key: str = DEFAULT_SR_COMBO_APP_KEY,
         game_biz: str = DEFAULT_SR_GAME_BIZ,
         op_biz: str = DEFAULT_SR_OP_BIZ,
         api_base: str = DEFAULT_SR_API_BASE,
         sdk_base: str = DEFAULT_SR_SDK_BASE,
+        passport_api_base: str = DEFAULT_SR_PASSPORT_API_BASE,
+        passport_app_id: str = DEFAULT_SR_PASSPORT_APP_ID,
+        sys_version: str = DEFAULT_SR_SYS_VERSION,
+        client_type: str = DEFAULT_SR_CLIENT_TYPE,
+        cps: str = DEFAULT_SR_CPS,
         combo_login_result: dict[str, Any] | None = None,
         profile_root: str | Path = "",
         account_tag: str = "default",
@@ -738,11 +1214,21 @@ class MihoyoStarRailCloudHttpClient:
         self.session_file = session_file
         self.api_base = api_base.rstrip("/")
         self.sdk_base = sdk_base.rstrip("/")
-        self.app_key = app_key
+        self.passport_api_base = passport_api_base.rstrip("/")
+        self.passport_app_id = str(passport_app_id or DEFAULT_SR_PASSPORT_APP_ID).strip()
+        # Dispatcher appEnv.appKey (preDispatchVerify, paasDispatch, getDispatchTicketInfo, ackDispatchTicket, leaveDispatchQueue)
+        self.dispatcher_app_key = str(app_key or DEFAULT_SR_DISPATCHER_APP_KEY)
+        self.app_key = self.dispatcher_app_key
+        # combo-web static app_key (x-rpc-combo_token HMAC & combo/granter/login/v2/login)
+        self.combo_app_key = str(combo_app_key or DEFAULT_SR_COMBO_APP_KEY)
         self.game_biz = game_biz
         self.op_biz = op_biz
+        self.sys_version = str(sys_version or DEFAULT_SR_SYS_VERSION)
+        self.client_type = str(client_type or DEFAULT_SR_CLIENT_TYPE)
+        self.cps = str(cps or DEFAULT_SR_CPS)
         self.timeout = max(1.0, float(timeout))
         self._http_requester = http_requester
+        self._last_response_cookies: dict[str, str] = {}
 
         loaded = load_native_session(
             profile_root=profile_root,
@@ -751,9 +1237,14 @@ class MihoyoStarRailCloudHttpClient:
         )
         self.combo_token = (combo_token or str(loaded.get("combo_token") or "")).strip()
         self.open_id = (open_id or str(loaded.get("open_id") or "")).strip()
+        self.aid = (aid or str(loaded.get("aid") or "") or self.open_id).strip()
         self.device_id = (device_id or str(loaded.get("device_id") or "")).strip() or str(uuid.uuid4())
-        self.app_id = str(app_id or loaded.get("app_id") or DEFAULT_SR_APP_ID).strip()
-        self.channel_id = str(channel_id or loaded.get("channel_id") or DEFAULT_SR_CHANNEL_ID).strip()
+        self.device_fp = (device_fp or str(loaded.get("device_fp") or "")).strip()
+        self.channel_token = str(loaded.get("channel_token") or "").strip()
+        eff_app_id = app_id if (app_id is not None and str(app_id).strip()) else loaded.get("app_id")
+        self.app_id = str(eff_app_id or DEFAULT_SR_APP_ID).strip()
+        eff_ch_id = channel_id if (channel_id is not None and str(channel_id).strip()) else loaded.get("channel_id")
+        self.channel_id = str(eff_ch_id or DEFAULT_SR_CHANNEL_ID).strip()
         if isinstance(combo_login_result, dict) and combo_login_result:
             self.combo_login_result = dict(combo_login_result)
         elif isinstance(loaded.get("combo_login_result"), dict) and loaded["combo_login_result"]:
@@ -764,6 +1255,7 @@ class MihoyoStarRailCloudHttpClient:
                 "channel_id": self.channel_id,
                 "open_id": self.open_id,
                 "combo_token": self.combo_token,
+                "device_id": self.device_id,
             }
 
         self.active_ticket: str = ""
@@ -773,13 +1265,24 @@ class MihoyoStarRailCloudHttpClient:
     def has_credentials(self) -> bool:
         return bool(self.combo_token and self.open_id)
 
+    def _profile_dir(self) -> Path | None:
+        if not self.profile_root:
+            return None
+        root = Path(self.profile_root).expanduser()
+        if not root.is_absolute():
+            root = (Path.cwd() / root).resolve()
+        return root / self.account_tag
+
     def save_session(self) -> Path | None:
         payload = {
             "combo_token": self.combo_token,
             "open_id": self.open_id,
+            "aid": self.aid or self.open_id,
             "device_id": self.device_id,
+            "device_fp": self.device_fp,
             "app_id": self.app_id,
             "channel_id": self.channel_id,
+            "channel_token": self.channel_token,
             "combo_login_result": self.combo_login_result,
         }
         return save_native_session(
@@ -795,7 +1298,7 @@ class MihoyoStarRailCloudHttpClient:
             channel_id=self.channel_id,
             open_id=self.open_id,
             combo_token=self.combo_token,
-            app_key=self.app_key,
+            app_key=self.combo_app_key,
             game_biz=self.game_biz,
         )
 
@@ -805,14 +1308,11 @@ class MihoyoStarRailCloudHttpClient:
             "Content-Type": "application/json",
             "Origin": "https://sr.mihoyo.com",
             "Referer": "https://sr.mihoyo.com/",
-            "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": DEFAULT_SR_USER_AGENT,
             "x-rpc-app_id": self.app_id,
-            "x-rpc-client_type": DEFAULT_SR_CLIENT_TYPE,
+            "x-rpc-client_type": self.client_type,
             "x-rpc-app_version": DEFAULT_SR_APP_VERSION,
-            "x-rpc-sys_version": DEFAULT_SR_SYS_VERSION,
+            "x-rpc-sys_version": self.sys_version,
             "x-rpc-channel": "mihoyo",
             "x-rpc-device_id": self.device_id,
             "x-rpc-device_name": "Chrome",
@@ -821,8 +1321,10 @@ class MihoyoStarRailCloudHttpClient:
             "x-rpc-cg_game_biz": self.game_biz,
             "x-rpc-op_biz": self.op_biz,
             "x-rpc-language": "zh-cn",
-            "x-rpc-cps": "mihoyo",
+            "x-rpc-cps": self.cps,
         }
+        if self.device_fp:
+            headers["x-rpc-device_fp"] = self.device_fp
         if include_auth:
             if not self.has_credentials():
                 raise MihoyoCredentialsMissingError(
@@ -842,7 +1344,26 @@ class MihoyoStarRailCloudHttpClient:
         data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         opener = _build_urllib_opener(url)
+        self._last_response_cookies = {}
         with opener.open(req, timeout=timeout) as resp:
+            try:
+                set_cookies = resp.headers.get_all("Set-Cookie") or []
+            except Exception:
+                sc = resp.headers.get("Set-Cookie")
+                set_cookies = [sc] if sc else []
+            for raw_sc in set_cookies:
+                jar = http.cookies.SimpleCookie()
+                try:
+                    jar.load(raw_sc)
+                    for k, morsel in jar.items():
+                        if k and morsel.value:
+                            self._last_response_cookies[k] = morsel.value
+                except Exception:
+                    first = str(raw_sc).split(";", 1)[0]
+                    if "=" in first:
+                        ck, cv = first.split("=", 1)
+                        if ck.strip() and cv.strip():
+                            self._last_response_cookies[ck.strip()] = cv.strip()
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw) if raw.strip() else {}
             if not isinstance(parsed, dict):
@@ -872,6 +1393,200 @@ class MihoyoStarRailCloudHttpClient:
         data = resp.get("data")
         return data if isinstance(data, dict) else {}
 
+    def _apply_combo_login_response(
+        self,
+        res: dict[str, Any],
+        *,
+        aid: str = "",
+        channel_token: str = "",
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        if res.get("combo_token"):
+            self.combo_token = str(res["combo_token"])
+        if res.get("open_id"):
+            self.open_id = str(res["open_id"])
+        if aid:
+            self.aid = str(aid)
+        elif not self.aid and self.open_id:
+            self.aid = self.open_id
+        if channel_token:
+            self.channel_token = str(channel_token)
+
+        merged: dict[str, Any] = {
+            **res,
+            "app_id": self.app_id,
+            "channel_id": self.channel_id,
+            "open_id": self.open_id,
+            "combo_token": self.combo_token,
+            "device_id": self.device_id,
+        }
+        if self.aid:
+            merged["aid"] = self.aid
+        if self.channel_token:
+            merged.setdefault("channel_token", self.channel_token)
+        self.combo_login_result = merged
+        if persist:
+            self.save_session()
+        return self.combo_login_result
+
+    def bootstrap_from_browser_cookies(
+        self,
+        cookies: dict[str, str] | None = None,
+        *,
+        profile_dir: str | Path | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Bootstrap ``combo_login_result`` from Chromium's ``Default/Cookies`` without re-login.
+
+        Mirrors live ``sr.mihoyo.com/cloud`` page reload:
+        1. Read ``.mihoyo.com`` cookies (passport session + ``_MHYUUID`` + ``DEVICEFP``).
+        2. ``POST https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame``
+           with ``x-rpc-app_id: "c90mr1bwo2rk"`` and ``x-rpc-device_id: _MHYUUID``.
+        3. Exchange via ``POST /combo/granter/login/v2/login`` (signed with ``combo-web`` ``app_key``),
+           falling back to ``POST /combo/granter/login/webLogin`` when the session is cookie-only.
+        """
+        eff_cookies: dict[str, str]
+        if cookies is not None:
+            eff_cookies = {str(k): str(v) for k, v in cookies.items() if k and v}
+        else:
+            pdir = Path(profile_dir).expanduser() if profile_dir else self._profile_dir()
+            if pdir is None:
+                return {}
+            eff_cookies = read_chromium_mihoyo_cookies(pdir)
+
+        if not eff_cookies or not _has_passport_session_cookies(eff_cookies):
+            return {}
+
+        if eff_cookies.get("_MHYUUID"):
+            self.device_id = eff_cookies["_MHYUUID"]
+        if eff_cookies.get("DEVICEFP"):
+            self.device_fp = eff_cookies["DEVICEFP"]
+
+        cookie_header = format_cookie_header(eff_cookies)
+        verify_headers: dict[str, str] = {
+            "Cookie": cookie_header,
+            "Origin": "https://sr.mihoyo.com",
+            "Referer": "https://sr.mihoyo.com/",
+            "x-rpc-app_id": self.passport_app_id,
+            "x-rpc-device_id": self.device_id,
+            "x-rpc-game_biz": self.game_biz,
+            "x-rpc-client_type": self.client_type,
+            "x-rpc-device_os": self.sys_version,
+        }
+        if self.device_fp:
+            verify_headers["x-rpc-device_fp"] = self.device_fp
+
+        verify_data = self._api_call(
+            "POST",
+            "/account/ma-cn-session/web/webVerifyForGame",
+            body={},
+            base_url=self.passport_api_base,
+            include_auth=False,
+            extra_headers=verify_headers,
+        )
+
+        # Merge any Set-Cookie tokens issued by webVerifyForGame
+        if self._last_response_cookies:
+            eff_cookies.update(self._last_response_cookies)
+            cookie_header = format_cookie_header(eff_cookies)
+
+        user_info = verify_data.get("user_info") or verify_data.get("userInfo") or {}
+        if not isinstance(user_info, dict):
+            user_info = {}
+        aid = str(
+            user_info.get("aid")
+            or verify_data.get("aid")
+            or verify_data.get("uid")
+            or eff_cookies.get("account_id_v2")
+            or eff_cookies.get("account_id")
+            or eff_cookies.get("ltuid_v2")
+            or eff_cookies.get("ltuid")
+            or ""
+        ).strip()
+
+        token_field = verify_data.get("token")
+        token_str = ""
+        if isinstance(token_field, dict):
+            token_str = str(token_field.get("token") or "").strip()
+        elif isinstance(token_field, str):
+            token_str = token_field.strip()
+        if not token_str:
+            token_str = str(verify_data.get("game_token") or verify_data.get("stoken") or "").strip()
+
+        combo_headers: dict[str, str] = {
+            "Cookie": cookie_header,
+            "x-rpc-device_id": self.device_id,
+            "x-rpc-game_biz": self.game_biz,
+            "x-rpc-client_type": self.client_type,
+            "x-rpc-channel_id": self.channel_id,
+            "x-rpc-device_os": self.sys_version,
+        }
+        if self.device_fp:
+            combo_headers["x-rpc-device_fp"] = self.device_fp
+
+        combo_res: dict[str, Any] = {}
+        if aid and token_str:
+            data_json = json.dumps({"uid": aid, "token": token_str, "guest": False}, separators=(",", ":"))
+            sign_fields = {
+                "app_id": self.app_id,
+                "channel_id": self.channel_id,
+                "data": data_json,
+                "device": self.device_id,
+            }
+            v2_body = {
+                **sign_fields,
+                "sign": sign_mihoyo_hmac(sign_fields, app_key=self.combo_app_key),
+            }
+            try:
+                combo_res = self._api_call(
+                    "POST",
+                    "/combo/granter/login/v2/login",
+                    body=v2_body,
+                    base_url=self.sdk_base,
+                    include_auth=False,
+                    extra_headers=combo_headers,
+                )
+            except MihoyoCloudApiError as exc:
+                logger.debug(
+                    "combo/granter/login/v2/login failed during cookie bootstrap (retcode=%s); "
+                    "falling back to combo/granter/login/webLogin",
+                    exc.retcode,
+                )
+                combo_res = self._api_call(
+                    "POST",
+                    "/combo/granter/login/webLogin",
+                    body={"app_id": int(self.app_id), "channel_id": int(self.channel_id)},
+                    base_url=self.sdk_base,
+                    include_auth=False,
+                    extra_headers=combo_headers,
+                )
+        else:
+            combo_res = self._api_call(
+                "POST",
+                "/combo/granter/login/webLogin",
+                body={"app_id": int(self.app_id), "channel_id": int(self.channel_id)},
+                base_url=self.sdk_base,
+                include_auth=False,
+                extra_headers=combo_headers,
+            )
+
+        if not combo_res.get("combo_token") or not combo_res.get("open_id"):
+            return {}
+
+        return self._apply_combo_login_response(
+            combo_res,
+            aid=aid,
+            channel_token=token_str,
+            persist=persist,
+        )
+
+    def ensure_credentials(self, *, persist: bool = True) -> bool:
+        """Ensure valid ``combo_token``/``open_id`` exist, bootstrapping from Chromium cookies if needed."""
+        if self.has_credentials():
+            return True
+        self.bootstrap_from_browser_cookies(persist=persist)
+        return self.has_credentials()
+
     # ── Control Plane Endpoints ─────────────────────────────────────────────
 
     def login(self) -> dict[str, Any]:
@@ -894,9 +1609,9 @@ class MihoyoStarRailCloudHttpClient:
         self,
         nodes: list[dict[str, Any]] | None = None,
         *,
-        speed_client_type: int = 2,
+        speed_client_type: int = DEFAULT_SR_SPEED_CLIENT_TYPE,
     ) -> list[dict[str, Any]]:
-        """``POST /dispatcher/api/getNodesInfo``."""
+        """``POST /dispatcher/api/getNodesInfo`` (live ``mod 26975`` uses ``speed_client_type=7`` for Web)."""
         data = self._api_call(
             "POST",
             "/dispatcher/api/getNodesInfo",
@@ -927,7 +1642,7 @@ class MihoyoStarRailCloudHttpClient:
         node_id: str,
         regions: list[Any] | None = None,
     ) -> dict[str, Any]:
-        """HMAC-signed ``POST /dispatcher/api/preDispatchVerify``."""
+        """HMAC-signed ``POST /dispatcher/api/preDispatchVerify`` (signed with dispatcher ``appEnv.appKey``)."""
         region_list = list(regions or [])
         sign_payload: dict[str, Any] = {
             "biz_key": self.game_biz,
@@ -939,9 +1654,37 @@ class MihoyoStarRailCloudHttpClient:
             "biz_key": self.game_biz,
             "node_id": str(node_id),
             "regions": region_list,
-            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.app_key),
+            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.dispatcher_app_key),
         }
         return self._api_call("POST", "/dispatcher/api/preDispatchVerify", body=body)
+
+    def _build_device_info_payload(self) -> dict[str, Any]:
+        """Build ``hkrpg_cn`` device info object matching live ``web.js`` ``s()`` for ``user_data.di``."""
+        cpu_count = os.cpu_count() or 4
+        return {
+            "operationSystem": self.sys_version,
+            "deviceModel": "unknown",
+            "processorCount": cpu_count,
+            "processorFrequency": cpu_count,
+            "processorType": "unknown",
+            "systemMemorySize": 8,
+            "DeviceSoC": "unknown",
+            "serial_number": f"{self.device_id}_{self.aid or self.open_id}",
+        }
+
+    @staticmethod
+    def _normalize_queue_type(queue_type: str | int | None) -> str:
+        """Normalize ``queue_type`` to live ``web.js`` string enum: ``""`` (NORMAL) or ``"coin"`` (COIN)."""
+        if queue_type is None or queue_type == "" or queue_type == 0:
+            return ""
+        if isinstance(queue_type, int):
+            return "coin" if queue_type == 1 else ""
+        norm = str(queue_type).strip().lower()
+        if norm in ("coin", "1", "paid", "prior"):
+            return "coin"
+        if norm in ("", "0", "normal", "free"):
+            return ""
+        return norm
 
     def paas_dispatch(
         self,
@@ -951,40 +1694,78 @@ class MihoyoStarRailCloudHttpClient:
         resolution: str = "1920x1080",
         fps: int = 30,
         codec_type: int = 1,
-        lang: str = "zh-CN",
+        bit_rate: int = DEFAULT_SR_BIT_RATE,
+        lang: str = "zh-cn",
         env: str = "2",
-        queue_type: int = 0,
+        ext_data: str = "",
+        queue_type: str | int = "",
         queue_switch: bool = False,
         cmd_line: str = "",
+        hint: Any = None,
+        net_state: int = DEFAULT_SR_NET_STATE,
+        dpi: int = 96,
+        device_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """HMAC-signed ``POST /dispatcher/api/paasDispatch``."""
+        """HMAC-signed ``POST /dispatcher/api/paasDispatch`` matching live ``web.js`` (mod 50757 + mod 37598)."""
         region_list = list(regions or [])
-        width_str, height_str = (resolution.split("x", 1) + ["1080"])[:2]
-        eff_cmd = cmd_line or f"lang={lang} w={width_str} h={height_str}"
+        parts = str(resolution or "1920x1080").lower().split("x", 1)
+        try:
+            width_int = int(parts[0]) if parts and parts[0] else 1920
+            height_int = int(parts[1]) if len(parts) > 1 and parts[1] else 1080
+        except ValueError:
+            width_int, height_int = 1920, 1080
+
+        norm_lang = str(lang or "zh-cn").strip().lower() or "zh-cn"
+        di_obj = dict(device_info) if isinstance(device_info, dict) else self._build_device_info_payload()
+        di_b64 = base64.b64encode(
+            json.dumps(di_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        user_data_str = json.dumps(
+            {
+                "dpi": int(dpi),
+                "w": width_int,
+                "h": height_int,
+                "lang": norm_lang,
+                "di": di_b64,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        eff_queue_type = self._normalize_queue_type(queue_type)
+
         sign_payload: dict[str, Any] = {
+            "bit_rate": int(bit_rate),
             "biz_key": self.game_biz,
-            "cmd_line": eff_cmd,
+            "cmd_line": str(cmd_line),
             "codec_type": int(codec_type),
             "env": str(env),
+            "ext_data": str(ext_data),
             "fps": int(fps),
             "node_id": str(node_id),
             "resolution": str(resolution),
+            "user_data": user_data_str,
         }
         if region_list:
             sign_payload["regions"] = json.dumps(region_list, ensure_ascii=False, separators=(",", ":"))
-        sig = sign_mihoyo_hmac(sign_payload, app_key=self.app_key)
+        sig = sign_mihoyo_hmac(sign_payload, app_key=self.dispatcher_app_key)
         body: dict[str, Any] = {
+            "hint": hint,
+            "net_state": int(net_state),
+            "queue_type": eff_queue_type,
+            "sign": sig,
+            "using_new_cmd_line": True,
+            "queue_switch": bool(queue_switch),
+            "bit_rate": int(bit_rate),
             "biz_key": self.game_biz,
-            "cmd_line": eff_cmd,
+            "cmd_line": str(cmd_line),
             "codec_type": int(codec_type),
             "env": str(env),
+            "ext_data": str(ext_data),
             "fps": int(fps),
             "node_id": str(node_id),
             "resolution": str(resolution),
+            "user_data": user_data_str,
             "regions": region_list,
-            "queue_type": int(queue_type),
-            "queue_switch": bool(queue_switch),
-            "sign": sig,
         }
         return self._api_call("POST", "/dispatcher/api/paasDispatch", body=body)
 
@@ -993,7 +1774,7 @@ class MihoyoStarRailCloudHttpClient:
         sign_payload = {"biz_key": self.game_biz, "ticket": str(ticket)}
         body = {
             **sign_payload,
-            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.app_key),
+            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.dispatcher_app_key),
         }
         return self._api_call("POST", "/dispatcher/api/getDispatchTicketInfo", body=body)
 
@@ -1002,20 +1783,26 @@ class MihoyoStarRailCloudHttpClient:
         sign_payload = {"biz_key": self.game_biz, "ticket": str(ticket)}
         body = {
             **sign_payload,
-            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.app_key),
+            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.dispatcher_app_key),
         }
         return self._api_call("POST", "/dispatcher/api/ackDispatchTicket", body=body)
 
-    def leave_dispatch_queue(self, ticket: str = "") -> dict[str, Any]:
-        """``POST /dispatcher/api/leaveDispatchQueue``."""
+    def leave_dispatch_queue(self, ticket: str = "", *, leave_type: int = 0) -> dict[str, Any]:
+        """HMAC-signed ``POST /dispatcher/api/leaveDispatchQueue``."""
         eff_ticket = str(ticket or self.active_ticket or "")
         if not eff_ticket:
             return {}
+        sign_payload = {"biz_key": self.game_biz, "ticket": eff_ticket}
+        body = {
+            **sign_payload,
+            "sign": sign_mihoyo_hmac(sign_payload, app_key=self.dispatcher_app_key),
+            "leave_type": int(leave_type),
+        }
         try:
             return self._api_call(
                 "POST",
                 "/dispatcher/api/leaveDispatchQueue",
-                body={"biz_key": self.game_biz, "ticket": eff_ticket},
+                body=body,
             )
         finally:
             if eff_ticket == self.active_ticket:
@@ -1027,7 +1814,7 @@ class MihoyoStarRailCloudHttpClient:
         resolution: str = "1920x1080",
         fps: int = 30,
         codec_type: int = 1,
-        lang: str = "zh-CN",
+        lang: str = "zh-cn",
         use_paid_time: bool = False,
         max_queue_seconds: float = 3600.0,
         poll_interval: float = 5.0,
@@ -1037,7 +1824,15 @@ class MihoyoStarRailCloudHttpClient:
         """Execute full login -> wallet -> status -> nodes -> preVerify -> dispatch -> queue -> ack flow."""
         if stop_check:
             stop_check()
-        self.login()
+        if not self.has_credentials():
+            self.bootstrap_from_browser_cookies(persist=True)
+        try:
+            self.login()
+        except MihoyoCloudApiError as exc:
+            if exc.retcode == -100 and self.bootstrap_from_browser_cookies(persist=True):
+                self.login()
+            else:
+                raise
 
         if stop_check:
             stop_check()
@@ -1062,9 +1857,9 @@ class MihoyoStarRailCloudHttpClient:
         if verify_data.get("maintenance_info"):
             raise NativeStreamError(f"云·星穹铁道维护中: {verify_data.get('maintenance_info')}")
 
-        # queue_type: 1 = paid/priority queue when enabled and user has paid minutes; 0 = standard
+        # queue_type: "coin" = paid/priority queue when enabled and user has paid minutes; "" = standard
         has_paid = bool((quota.get("paid_minutes") or 0) > 0)
-        queue_type = 1 if (use_paid_time and has_paid) else 0
+        queue_type = "coin" if (use_paid_time and has_paid) else ""
 
         if stop_check:
             stop_check()
@@ -1187,7 +1982,7 @@ class MihoyoStarRailCloudHttpClient:
         }
         body = {
             **sign_fields,
-            "sign": sign_mihoyo_hmac(sign_fields, app_key=self.app_key),
+            "sign": sign_mihoyo_hmac(sign_fields, app_key=self.combo_app_key),
         }
         res = self._api_call(
             "POST",
@@ -1196,20 +1991,12 @@ class MihoyoStarRailCloudHttpClient:
             base_url=self.sdk_base,
             include_auth=False,
         )
-        if res.get("combo_token"):
-            self.combo_token = str(res["combo_token"])
-        if res.get("open_id"):
-            self.open_id = str(res["open_id"])
-        self.combo_login_result = {
-            **res,
-            "app_id": self.app_id,
-            "channel_id": self.channel_id,
-            "open_id": self.open_id,
-            "combo_token": self.combo_token,
-        }
-        if persist:
-            self.save_session()
-        return self.combo_login_result
+        return self._apply_combo_login_response(
+            res,
+            aid=str(uid),
+            channel_token=str(token),
+            persist=persist,
+        )
 
 
 # ── CGMF Binary Video Frame Parser ──────────────────────────────────────────
@@ -1330,18 +2117,57 @@ class NativeStreamClient:
         height: int | None = None,
         enable_audio: bool = False,
         combo_login_result: dict[str, Any] | None = None,
+        aid: str = "",
+        sdk_version: str = DEFAULT_SR_CG_SDK_VERSION,
+        terminal_type: int = DEFAULT_SR_TERMINAL_TYPE,
+        device_id: str = "",
+        app_id: str = "",
+        channel_id: str = "",
+        open_id: str = "",
+        combo_token: str = "",
         auto_accept_agreement: bool = True,
     ) -> dict[str, Any]:
         """Call ``POST /api/sessions`` to start a miHoYo Cloud WebRTC session."""
         if isinstance(sdk_params, SdkStartGameParams):
             mihoyo_cfg = sdk_params.to_sidecar_mihoyo_payload(
                 combo_login_result=combo_login_result,
+                aid=aid,
+                sdk_version=sdk_version,
+                terminal_type=terminal_type,
+                device_id=device_id,
+                app_id=app_id,
+                channel_id=channel_id,
+                open_id=open_id,
+                combo_token=combo_token,
                 auto_accept_agreement=auto_accept_agreement,
             )
         elif isinstance(sdk_params, dict):
             mihoyo_cfg = dict(sdk_params)
             if combo_login_result is not None and "combo_login_result" not in mihoyo_cfg:
                 mihoyo_cfg["combo_login_result"] = dict(combo_login_result)
+            combo_dict = mihoyo_cfg.get("combo_login_result")
+            combo_map = combo_dict if isinstance(combo_dict, dict) else {}
+            eff_open_id = str(open_id or mihoyo_cfg.get("open_id") or combo_map.get("open_id") or "")
+            eff_aid = str(aid or mihoyo_cfg.get("aid") or combo_map.get("aid") or eff_open_id or "")
+            mihoyo_cfg.setdefault("aid", eff_aid)
+            mihoyo_cfg.setdefault("sdk_version", str(sdk_version or DEFAULT_SR_CG_SDK_VERSION))
+            mihoyo_cfg.setdefault(
+                "terminal_type", int(terminal_type if terminal_type is not None else DEFAULT_SR_TERMINAL_TYPE)
+            )
+            eff_device_id = str(device_id or combo_map.get("device_id") or "")
+            eff_app_id = str(app_id or combo_map.get("app_id") or "")
+            eff_channel_id = str(channel_id or combo_map.get("channel_id") or "")
+            eff_combo_token = str(combo_token or combo_map.get("combo_token") or "")
+            if eff_device_id:
+                mihoyo_cfg.setdefault("device_id", eff_device_id)
+            if eff_app_id:
+                mihoyo_cfg.setdefault("app_id", eff_app_id)
+            if eff_channel_id:
+                mihoyo_cfg.setdefault("channel_id", eff_channel_id)
+            if eff_open_id:
+                mihoyo_cfg.setdefault("open_id", eff_open_id)
+            if eff_combo_token:
+                mihoyo_cfg.setdefault("combo_token", eff_combo_token)
             mihoyo_cfg.setdefault("auto_accept_agreement", bool(auto_accept_agreement))
         else:
             raise TypeError("sdk_params must be SdkStartGameParams or dict")

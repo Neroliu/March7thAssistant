@@ -11,9 +11,11 @@ import json
 import logging
 import os
 import socketserver
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,7 +41,13 @@ from plugins.headless_server.hooks import (
 )
 from plugins.headless_server.native_stream import (
     CGMF_FORMAT_BGR24,
+    DEFAULT_SR_APP_ID,
     DEFAULT_SR_APP_KEY,
+    DEFAULT_SR_CG_SDK_VERSION,
+    DEFAULT_SR_COMBO_APP_KEY,
+    DEFAULT_SR_DISPATCHER_APP_KEY,
+    DEFAULT_SR_PASSPORT_APP_ID,
+    DEFAULT_SR_TERMINAL_TYPE,
     MihoyoCloudApiError,
     MihoyoStarRailCloudHttpClient,
     NativeCloudInput,
@@ -49,11 +57,14 @@ from plugins.headless_server.native_stream import (
     build_cgmf_frame,
     build_combo_token_header,
     decode_sdk_start_game_params,
+    decrypt_chromium_cookie_value,
     encode_sdk_start_game_params,
+    encrypt_chromium_v10_cookie,
     load_native_session,
     parse_cgmf_frame,
     parse_wallet_response_to_cloud_quota,
     probe_sidecar_health,
+    read_chromium_mihoyo_cookies,
     resolve_transport_mode,
     save_native_session,
     sign_mihoyo_hmac,
@@ -222,30 +233,43 @@ def _start_mock_sidecar(state: _MockSidecarState) -> tuple[_ThreadedHTTPServer, 
 
 class TestMihoyoSigningAndProtobuf(unittest.TestCase):
     def test_hmac_sha256_and_combo_token_header(self):
+        self.assertEqual(DEFAULT_SR_APP_ID, "8")
+        self.assertEqual(DEFAULT_SR_COMBO_APP_KEY, "4650f3a396d34d576c3d65df26415394")
+        self.assertEqual(DEFAULT_SR_DISPATCHER_APP_KEY, "1fbf60a3582bf2ed05810954ee2349b9")
+        self.assertEqual(DEFAULT_SR_APP_KEY, DEFAULT_SR_DISPATCHER_APP_KEY)
+
         params = {
             "open_id": "100200300",
-            "app_id": "11",
+            "app_id": "8",
             "combo_token": "tok_abc_123",
             "channel_id": "1",
         }
-        expected_canonical = "app_id=11&channel_id=1&combo_token=tok_abc_123&open_id=100200300"
-        expected_sig = hmac.new(
-            DEFAULT_SR_APP_KEY.encode("utf-8"),
+        expected_canonical = "app_id=8&channel_id=1&combo_token=tok_abc_123&open_id=100200300"
+        expected_dispatcher_sig = hmac.new(
+            DEFAULT_SR_DISPATCHER_APP_KEY.encode("utf-8"),
+            expected_canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        expected_combo_sig = hmac.new(
+            DEFAULT_SR_COMBO_APP_KEY.encode("utf-8"),
             expected_canonical.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
 
-        self.assertEqual(sign_mihoyo_hmac(params), expected_sig)
+        self.assertEqual(sign_mihoyo_hmac(params), expected_dispatcher_sig)
+        self.assertEqual(sign_mihoyo_hmac(params, app_key=DEFAULT_SR_COMBO_APP_KEY), expected_combo_sig)
+        self.assertNotEqual(expected_dispatcher_sig, expected_combo_sig)
 
+        # x-rpc-combo_token MUST be signed with combo-web app_key (NOT dispatcher appEnv.appKey)
         header = build_combo_token_header(
-            app_id="11",
+            app_id="8",
             channel_id="1",
             open_id="100200300",
             combo_token="tok_abc_123",
         )
         self.assertEqual(
             header,
-            f"ai=11;ci=1;oi=100200300;ct=tok_abc_123;si={expected_sig};bi=hkrpg_cn",
+            f"ai=8;ci=1;oi=100200300;ct=tok_abc_123;si={expected_combo_sig};bi=hkrpg_cn",
         )
 
     def test_sdk_start_game_params_protobuf_roundtrip_and_unknown_fields(self):
@@ -302,17 +326,30 @@ class TestMihoyoSigningAndProtobuf(unittest.TestCase):
         self.assertEqual(decoded.rtc_udp_port_ipv6, 24681)
 
         sidecar_dict = decoded.to_sidecar_mihoyo_payload(
-            combo_login_result={"open_id": "100200300", "combo_token": "tok"},
+            combo_login_result={"open_id": "100200300", "combo_token": "tok", "app_id": "8", "channel_id": "1"},
+            aid="100200300",
+            sdk_version=DEFAULT_SR_CG_SDK_VERSION,
+            terminal_type=DEFAULT_SR_TERMINAL_TYPE,
             auto_accept_agreement=True,
         )
         self.assertEqual(sidecar_dict["ws_url"], "wss://rtc.mihoyo.example/ws")
         self.assertEqual(sidecar_dict["game_token"], "gtoken-xyz")
+        self.assertEqual(sidecar_dict["aid"], "100200300")
+        self.assertEqual(sidecar_dict["sdk_version"], "6.2.0.25")
+        self.assertEqual(sidecar_dict["terminal_type"], 16)
         self.assertEqual(sidecar_dict["sid"], "sid-998877")
         self.assertEqual(sidecar_dict["pod_id"], "pod-sh-42")
         self.assertEqual(sidecar_dict["game_svr_addr"], "203.0.113.10")
         self.assertEqual(sidecar_dict["rtc_udp_port"], 24680)
         self.assertEqual(sidecar_dict["control_channel_url"], "wss://ctrl.mihoyo.example/ctrl")
-        self.assertEqual(sidecar_dict["combo_login_result"], {"open_id": "100200300", "combo_token": "tok"})
+        self.assertEqual(
+            sidecar_dict["combo_login_result"],
+            {"open_id": "100200300", "combo_token": "tok", "app_id": "8", "channel_id": "1"},
+        )
+        self.assertEqual(sidecar_dict["open_id"], "100200300")
+        self.assertEqual(sidecar_dict["combo_token"], "tok")
+        self.assertEqual(sidecar_dict["app_id"], "8")
+        self.assertEqual(sidecar_dict["channel_id"], "1")
         self.assertTrue(sidecar_dict["auto_accept_agreement"])
 
 
@@ -392,6 +429,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             if url.endswith("/dispatcher/api/statusCheck"):
                 return {"retcode": 0, "data": {"status": "OK"}}
             if url.endswith("/dispatcher/api/getNodesInfo"):
+                assert body is not None and body["speed_client_type"] == 7
                 return {
                     "retcode": 0,
                     "data": {
@@ -403,13 +441,53 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 }
             if url.endswith("/dispatcher/api/preDispatchVerify"):
                 assert body is not None and body["node_id"] == "node-a" and body["sign"]
+                expected_verify_sign = sign_mihoyo_hmac(
+                    {"biz_key": "hkrpg_cn", "node_id": "node-a", "regions": "[1]"},
+                    app_key=DEFAULT_SR_DISPATCHER_APP_KEY,
+                )
+                assert body["sign"] == expected_verify_sign
                 return {"retcode": 0, "data": {"maintenance_info": None}}
             if url.endswith("/dispatcher/api/paasDispatch"):
                 assert body is not None
-                assert body["resolution"] == "1920x1080"
+                assert body["bit_rate"] == 5120000
+                assert body["biz_key"] == "hkrpg_cn"
+                assert body["cmd_line"] == ""
                 assert body["codec_type"] == 1
-                assert "lang=zh-CN" in body["cmd_line"]
-                assert body["sign"]
+                assert body["env"] == "2"
+                assert body["ext_data"] == ""
+                assert body["fps"] == 30
+                assert body["node_id"] == "node-a"
+                assert body["resolution"] == "1920x1080"
+                assert body["regions"] == [1]
+                assert body["using_new_cmd_line"] is True
+                assert body["hint"] is None
+                assert body["net_state"] == 4
+                assert body["queue_type"] == ""
+                assert isinstance(body["queue_type"], str)
+                assert body["queue_switch"] is False
+                ud = json.loads(body["user_data"])
+                assert ud["dpi"] == 96
+                assert ud["w"] == 1920 and ud["h"] == 1080
+                assert ud["lang"] == "zh-cn"
+                di_obj = json.loads(base64.b64decode(ud["di"]).decode("utf-8"))
+                assert di_obj["serial_number"] == "dev-abc_oi-123"
+                expected_sign = sign_mihoyo_hmac(
+                    {
+                        "bit_rate": 5120000,
+                        "biz_key": "hkrpg_cn",
+                        "cmd_line": "",
+                        "codec_type": 1,
+                        "env": "2",
+                        "ext_data": "",
+                        "fps": 30,
+                        "node_id": "node-a",
+                        "regions": "[1]",
+                        "resolution": "1920x1080",
+                        "user_data": body["user_data"],
+                    },
+                    app_key=DEFAULT_SR_DISPATCHER_APP_KEY,
+                )
+                assert body["sign"] == expected_sign
                 return {
                     "retcode": 0,
                     "data": {
@@ -431,6 +509,10 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 }
             if url.endswith("/dispatcher/api/ackDispatchTicket"):
                 assert body is not None and body["ticket"] == "tkt-77"
+                assert body["sign"] == sign_mihoyo_hmac(
+                    {"biz_key": "hkrpg_cn", "ticket": "tkt-77"},
+                    app_key=DEFAULT_SR_DISPATCHER_APP_KEY,
+                )
                 return {"retcode": 0, "data": {}}
             raise AssertionError(f"Unexpected URL: {url}")
 
@@ -444,7 +526,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
         sdk_params, quota = client.dispatch_and_wait(
             resolution="1920x1080",
             codec_type=1,
-            lang="zh-CN",
+            lang="zh-cn",
             poll_interval=0.05,
             on_quota=observed_quota.append,
         )
@@ -456,10 +538,67 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
         self.assertEqual(sdk_params.game_server_wss_url, "wss://sr-rtc.example/ws")
         self.assertEqual(quota["remaining_minutes"], 32)
         self.assertEqual(len(observed_quota), 1)
-        # Verify signed x-rpc-combo_token header was attached to control-plane calls
-        self.assertIn("x-rpc-combo_token", calls[0][2])
-        self.assertIn(";bi=hkrpg_cn", calls[0][2]["x-rpc-combo_token"])
+        # Verify headers and combo-web HMAC x-rpc-combo_token on control-plane calls
+        hdrs0 = calls[0][2]
+        self.assertEqual(hdrs0["x-rpc-app_id"], "8")
+        self.assertEqual(hdrs0["x-rpc-cps"], "pc_mihoyo")
+        self.assertEqual(hdrs0["x-rpc-client_type"], "16")
+        self.assertEqual(hdrs0["x-rpc-sys_version"], "Windows 10")
+        self.assertEqual(hdrs0["x-rpc-language"], "zh-cn")
+        expected_combo_hdr = build_combo_token_header(
+            app_id="8",
+            channel_id="1",
+            open_id="oi-123",
+            combo_token="ct-999",
+            app_key=DEFAULT_SR_COMBO_APP_KEY,
+        )
+        self.assertEqual(hdrs0["x-rpc-combo_token"], expected_combo_hdr)
         self.assertEqual(poll_count["n"], 2)
+
+    def test_paas_dispatch_coin_queue_type_and_empty_regions_signing(self):
+        captured: list[dict] = []
+
+        def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+            if body is not None:
+                captured.append(body)
+            return {"retcode": 0, "data": {"result_code": "FINISHED", "finish_result": {"sdk_param": ""}}}
+
+        client = MihoyoStarRailCloudHttpClient(
+            combo_token="ct-coin",
+            open_id="oi-coin",
+            device_id="dev-coin",
+            http_requester=fake_req,
+        )
+        client.paas_dispatch(
+            node_id="node-empty-reg",
+            regions=[],
+            resolution="1920x1080",
+            fps=60,
+            queue_type="coin",
+        )
+        self.assertEqual(len(captured), 1)
+        body = captured[0]
+        self.assertEqual(body["queue_type"], "coin")
+        self.assertIsInstance(body["queue_type"], str)
+        self.assertEqual(body["regions"], [])
+        self.assertEqual(body["fps"], 60)
+        # Empty regions MUST NOT appear in HMAC sign payload
+        expected_sign = sign_mihoyo_hmac(
+            {
+                "bit_rate": 5120000,
+                "biz_key": "hkrpg_cn",
+                "cmd_line": "",
+                "codec_type": 1,
+                "env": "2",
+                "ext_data": "",
+                "fps": 60,
+                "node_id": "node-empty-reg",
+                "resolution": "1920x1080",
+                "user_data": body["user_data"],
+            },
+            app_key=DEFAULT_SR_DISPATCHER_APP_KEY,
+        )
+        self.assertEqual(body["sign"], expected_sign)
 
     def test_dispatch_aborts_early_on_exhausted_wallet(self):
         endpoints: list[str] = []
@@ -511,7 +650,14 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             if url.endswith("/dispatcher/api/getDispatchTicketInfo"):
                 return {"retcode": 0, "data": {"ticket_status": "QUEUEING"}}
             if url.endswith("/dispatcher/api/leaveDispatchQueue"):
-                left_tickets.append(str((body or {}).get("ticket")))
+                assert body is not None
+                expected_leave_sign = sign_mihoyo_hmac(
+                    {"biz_key": "hkrpg_cn", "ticket": "tkt-timeout"},
+                    app_key=DEFAULT_SR_DISPATCHER_APP_KEY,
+                )
+                assert body["sign"] == expected_leave_sign
+                assert body["leave_type"] == 0
+                left_tickets.append(str(body.get("ticket")))
                 return {"retcode": 0, "data": {}}
             raise AssertionError(url)
 
@@ -539,6 +685,17 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                     }
                 if url.endswith("/combo/granter/login/v2/login"):
                     assert body and body["sign"]
+                    assert body["app_id"] == "8"
+                    expected_qr_sign = sign_mihoyo_hmac(
+                        {
+                            "app_id": body["app_id"],
+                            "channel_id": body["channel_id"],
+                            "data": body["data"],
+                            "device": body["device"],
+                        },
+                        app_key=DEFAULT_SR_COMBO_APP_KEY,
+                    )
+                    assert body["sign"] == expected_qr_sign
                     return {"retcode": 0, "data": {"open_id": "9001", "combo_token": "combo-fresh"}}
                 raise AssertionError(url)
 
@@ -565,7 +722,7 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             ldb_dir.mkdir(parents=True, exist_ok=True)
             blob = (
                 b"\x00\x01combo_login_result"
-                + json.dumps({"open_id": "5566", "combo_token": "ldb_tok_77", "app_id": "11", "channel_id": "1"}).encode(
+                + json.dumps({"open_id": "5566", "combo_token": "ldb_tok_77", "app_id": "8", "channel_id": "1"}).encode(
                     "utf-8"
                 )
                 + b"\x00\xff"
@@ -574,6 +731,241 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             sess = load_native_session(profile_root=tmp, account_tag="acc1")
             self.assertEqual(sess["open_id"], "5566")
             self.assertEqual(sess["combo_token"], "ldb_tok_77")
+            self.assertEqual(sess["app_id"], "8")
+
+    def _create_chromium_cookies_db(self, profile_dir: Path, rows: list[tuple]) -> Path:
+        db_path = profile_dir / "Default" / "Cookies"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE cookies (
+                    host_key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    encrypted_value BLOB NOT NULL,
+                    expires_utc INTEGER NOT NULL,
+                    last_access_utc INTEGER NOT NULL
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO cookies (host_key, name, value, encrypted_value, expires_utc, last_access_utc) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path
+
+    def test_chromium_cookie_decryption_v10_chrome130_and_plaintext(self):
+        # Plaintext v10 (pre-Chrome 130)
+        enc_old = encrypt_chromium_v10_cookie("tok_v10_plain", host_key=".mihoyo.com", include_host_hash=False)
+        self.assertTrue(enc_old.startswith(b"v10"))
+        self.assertEqual(decrypt_chromium_cookie_value(enc_old, host_key=".mihoyo.com"), "tok_v10_plain")
+
+        # Chrome 130+ with 32-byte SHA256(host_key) prefix
+        enc_130 = encrypt_chromium_v10_cookie("tok_chrome130_secret", host_key=".mihoyo.com", include_host_hash=True)
+        self.assertEqual(decrypt_chromium_cookie_value(enc_130, host_key=".mihoyo.com"), "tok_chrome130_secret")
+
+        # Full SQLite DB read with mixed plaintext, v10, Chrome 130+ v10, expired, and unrelated host
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "acc-cookies"
+            future_chrome_us = int((time.time() + 86400 + 11644473600) * 1_000_000)
+            past_chrome_us = int((time.time() - 86400 + 11644473600) * 1_000_000)
+            self._create_chromium_cookies_db(
+                prof,
+                [
+                    (".mihoyo.com", "cookie_token_v2", "", enc_130, future_chrome_us, 100),
+                    ("passport-api.mihoyo.com", "account_id_v2", "", enc_old, 0, 200),
+                    (".mihoyo.com", "_MHYUUID", "uuid-mhy-9999", b"", future_chrome_us, 150),
+                    (".mihoyo.com", "DEVICEFP", "fp-device-8888", b"", future_chrome_us, 160),
+                    (".mihoyo.com", "expired_tok", "old_val", b"", past_chrome_us, 50),
+                    (".other.example", "cookie_token_v2", "hijack", b"", future_chrome_us, 999),
+                ],
+            )
+            cookies = read_chromium_mihoyo_cookies(prof)
+            self.assertEqual(cookies["cookie_token_v2"], "tok_chrome130_secret")
+            self.assertEqual(cookies["account_id_v2"], "tok_v10_plain")
+            self.assertEqual(cookies["_MHYUUID"], "uuid-mhy-9999")
+            self.assertEqual(cookies["DEVICEFP"], "fp-device-8888")
+            self.assertNotIn("expired_tok", cookies)
+
+    def test_bootstrap_from_browser_cookies_webverify_to_v2_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "browser-acc"
+            enc_cookie = encrypt_chromium_v10_cookie("v2_sess_abc", host_key=".mihoyo.com", include_host_hash=True)
+            self._create_chromium_cookies_db(
+                prof,
+                [
+                    (".mihoyo.com", "cookie_token_v2", "", enc_cookie, 0, 100),
+                    (".mihoyo.com", "account_id_v2", "778899", b"", 0, 100),
+                    (".mihoyo.com", "_MHYUUID", "mhy-dev-uuid-42", b"", 0, 100),
+                    (".mihoyo.com", "DEVICEFP", "mhy-fp-42", b"", 0, 100),
+                ],
+            )
+
+            seen_calls: list[tuple[str, str, dict, dict | None]] = []
+
+            def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+                seen_calls.append((method, url, headers, body))
+                if url == "https://passport-api.mihoyo.com/account/ma-cn-session/web/webVerifyForGame":
+                    assert headers["x-rpc-app_id"] == DEFAULT_SR_PASSPORT_APP_ID
+                    assert headers["x-rpc-device_id"] == "mhy-dev-uuid-42"
+                    assert headers["x-rpc-device_fp"] == "mhy-fp-42"
+                    assert "cookie_token_v2=v2_sess_abc" in headers["Cookie"]
+                    return {
+                        "retcode": 0,
+                        "data": {
+                            "user_info": {"aid": "778899", "mid": "mid_778899"},
+                            "token": {"token_type": 1, "token": "game_stoken_xyz"},
+                        },
+                    }
+                if url == "https://hkrpg-sdk.mihoyo.com/hkrpg_cn/combo/granter/login/v2/login":
+                    assert body is not None
+                    assert body["app_id"] == "8"
+                    assert body["channel_id"] == "1"
+                    assert body["device"] == "mhy-dev-uuid-42"
+                    assert json.loads(body["data"]) == {
+                        "uid": "778899",
+                        "token": "game_stoken_xyz",
+                        "guest": False,
+                    }
+                    expected_sig = sign_mihoyo_hmac(
+                        {
+                            "app_id": "8",
+                            "channel_id": "1",
+                            "data": body["data"],
+                            "device": "mhy-dev-uuid-42",
+                        },
+                        app_key=DEFAULT_SR_COMBO_APP_KEY,
+                    )
+                    assert body["sign"] == expected_sig
+                    return {
+                        "retcode": 0,
+                        "data": {
+                            "combo_id": "cid-1",
+                            "open_id": "778899",
+                            "combo_token": "minted_combo_tok",
+                            "data": '{"guest":false}',
+                            "account_type": 1,
+                        },
+                    }
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            client = MihoyoStarRailCloudHttpClient(
+                profile_root=tmp,
+                account_tag="browser-acc",
+                http_requester=fake_req,
+            )
+            self.assertFalse(client.has_credentials())
+            self.assertTrue(client.ensure_credentials(persist=True))
+            self.assertEqual(client.open_id, "778899")
+            self.assertEqual(client.aid, "778899")
+            self.assertEqual(client.combo_token, "minted_combo_tok")
+            self.assertEqual(client.device_id, "mhy-dev-uuid-42")
+            self.assertEqual(client.combo_login_result["data"], '{"guest":false}')
+            self.assertEqual(client.combo_login_result["combo_id"], "cid-1")
+            self.assertEqual(len(seen_calls), 2)
+
+            # Session persisted to native_session.json for fast reuse
+            reloaded = load_native_session(profile_root=tmp, account_tag="browser-acc")
+            self.assertEqual(reloaded["combo_token"], "minted_combo_tok")
+            self.assertEqual(reloaded["open_id"], "778899")
+            self.assertEqual(reloaded["device_id"], "mhy-dev-uuid-42")
+
+    def test_bootstrap_falls_back_to_combo_web_login_when_cookie_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "web-only-acc"
+            self._create_chromium_cookies_db(
+                prof,
+                [
+                    (".mihoyo.com", "cookie_token_v2", "ct_cookie_only", b"", 0, 100),
+                    (".mihoyo.com", "_MHYUUID", "dev-web-1", b"", 0, 100),
+                ],
+            )
+            urls: list[str] = []
+
+            def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+                urls.append(url)
+                if url.endswith("/webVerifyForGame"):
+                    return {"retcode": 0, "data": {"user_info": {"aid": "445566"}}}
+                if url.endswith("/combo/granter/login/webLogin"):
+                    assert body == {"app_id": 8, "channel_id": 1}
+                    assert "cookie_token_v2=ct_cookie_only" in headers["Cookie"]
+                    return {
+                        "retcode": 0,
+                        "data": {
+                            "open_id": "445566",
+                            "combo_token": "weblogin_combo_tok",
+                            "data": '{"guest":false}',
+                        },
+                    }
+                raise AssertionError(url)
+
+            client = MihoyoStarRailCloudHttpClient(
+                profile_root=tmp,
+                account_tag="web-only-acc",
+                http_requester=fake_req,
+            )
+            self.assertTrue(client.ensure_credentials(persist=False))
+            self.assertEqual(client.combo_token, "weblogin_combo_tok")
+            self.assertEqual(client.open_id, "445566")
+            self.assertEqual(len(urls), 2)
+
+    def test_dispatch_auto_refreshes_expired_combo_token_via_browser_cookies(self):
+        sdk_b64 = self._sample_sdk_param_b64()
+        login_attempts = {"n": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "stale-acc"
+            self._create_chromium_cookies_db(
+                prof,
+                [
+                    (".mihoyo.com", "cookie_token_v2", "fresh_cookie", b"", 0, 100),
+                    (".mihoyo.com", "_MHYUUID", "dev-stale", b"", 0, 100),
+                ],
+            )
+
+            def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+                if url.endswith("/gamer/api/login"):
+                    login_attempts["n"] += 1
+                    if login_attempts["n"] == 1:
+                        return {"retcode": -100, "message": "TOKEN_INVALID"}
+                    assert "ct=refreshed_ct" in headers["x-rpc-combo_token"]
+                    return {"retcode": 0, "data": {}}
+                if url.endswith("/webVerifyForGame"):
+                    return {
+                        "retcode": 0,
+                        "data": {"user_info": {"aid": "3344"}, "token": {"token": "tok_new"}},
+                    }
+                if url.endswith("/combo/granter/login/v2/login"):
+                    return {"retcode": 0, "data": {"open_id": "3344", "combo_token": "refreshed_ct"}}
+                if url.endswith("/wallet/wallet/get"):
+                    return {"retcode": 0, "data": {"free_time": {"free_time": 10}, "play_card": {"remaining_sec": 0}}}
+                if url.endswith("/dispatcher/api/statusCheck"):
+                    return {"retcode": 0, "data": {}}
+                if url.endswith("/dispatcher/api/getNodesInfo"):
+                    return {"retcode": 0, "data": {"nodes": [{"node_id": "n1", "recommend": True}]}}
+                if url.endswith("/dispatcher/api/preDispatchVerify"):
+                    return {"retcode": 0, "data": {}}
+                if url.endswith("/dispatcher/api/paasDispatch"):
+                    return {"retcode": 0, "data": {"result_code": "FINISHED", "finish_result": {"sdk_param": sdk_b64}}}
+                raise AssertionError(url)
+
+            client = MihoyoStarRailCloudHttpClient(
+                combo_token="expired_ct",
+                open_id="3344",
+                profile_root=tmp,
+                account_tag="stale-acc",
+                http_requester=fake_req,
+            )
+            sdk_params, _ = client.dispatch_and_wait()
+            self.assertEqual(login_attempts["n"], 2)
+            self.assertEqual(client.combo_token, "refreshed_ct")
+            self.assertEqual(sdk_params.sid, "sid-sr-1")
 
     def test_api_nonzero_retcode_raises_error(self):
         def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
@@ -647,12 +1039,20 @@ class TestNativeStreamClientAndInput(unittest.TestCase):
             created = client.start_mihoyo_session(
                 params,
                 account_tag="main-acc",
-                combo_login_result={"open_id": "42"},
+                combo_login_result={"open_id": "42", "combo_token": "ct-42", "app_id": "8", "channel_id": "1"},
+                aid="42",
+                sdk_version="6.2.0.25",
+                terminal_type=16,
             )
             self.assertEqual(created["session_id"], "sess-1")
             self.assertEqual(state.create_payloads[0]["game_id"], "m7a")
             self.assertEqual(state.create_payloads[0]["protocol"], "mihoyo")
-            self.assertEqual(state.create_payloads[0]["mihoyo"]["rtc_udp_port"], 12345)
+            mihoyo_payload = state.create_payloads[0]["mihoyo"]
+            self.assertEqual(mihoyo_payload["rtc_udp_port"], 12345)
+            self.assertEqual(mihoyo_payload["aid"], "42")
+            self.assertEqual(mihoyo_payload["sdk_version"], "6.2.0.25")
+            self.assertEqual(mihoyo_payload["terminal_type"], 16)
+            self.assertEqual(mihoyo_payload["combo_login_result"]["open_id"], "42")
 
             st = client.wait_streaming(timeout=2.0, poll_interval=0.05)
             self.assertEqual(st["state"], "streaming")
@@ -931,6 +1331,17 @@ class TestHooksSettingsAndRuntimeNativeMode(unittest.TestCase):
                 self.assertTrue(ctrl.is_in_game())
                 self.assertEqual(ctrl.enter_cloud_game(), "game_running")
 
+                # Verify cgm-webrtc POST /api/sessions received aid, sdk_version, terminal_type & combo_login_result
+                self.assertEqual(len(state.create_payloads), 1)
+                mihoyo_cfg = state.create_payloads[0]["mihoyo"]
+                self.assertEqual(mihoyo_cfg["aid"], "oi-live")
+                self.assertEqual(mihoyo_cfg["sdk_version"], "6.2.0.25")
+                self.assertEqual(mihoyo_cfg["terminal_type"], 16)
+                self.assertEqual(mihoyo_cfg["combo_login_result"]["open_id"], "oi-live")
+                self.assertEqual(mihoyo_cfg["combo_login_result"]["combo_token"], "ct-live")
+                self.assertEqual(mihoyo_cfg["device_id"], "dev-live")
+                self.assertEqual(mihoyo_cfg["app_id"], "8")
+
                 # Quota file persisted
                 persisted_q = read_quota_file(quota_file)
                 self.assertIsNotNone(persisted_q)
@@ -1017,6 +1428,78 @@ class TestHooksSettingsAndRuntimeNativeMode(unittest.TestCase):
                 q = read_quota_file(quota_file)
                 self.assertIsNotNone(q)
                 self.assertTrue(q["exhausted"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_hooks_native_mode_bootstraps_from_chromium_cookies_without_session_json(self):
+        from module.game.cloud import CloudGameController
+
+        state = _MockSidecarState(token="t-boot")
+        srv, sidecar_url = _start_mock_sidecar(state)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db_path = Path(tmp) / "cookie-only" / "Default" / "Cookies"
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(db_path)
+                try:
+                    conn.execute(
+                        "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, "
+                        "encrypted_value BLOB, expires_utc INTEGER, last_access_utc INTEGER)"
+                    )
+                    enc_ct = encrypt_chromium_v10_cookie("cookie_live_tok", host_key=".mihoyo.com")
+                    conn.executemany(
+                        "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            (".mihoyo.com", "cookie_token_v2", "", enc_ct, 0, 100),
+                            (".mihoyo.com", "_MHYUUID", "dev-hook-uuid", b"", 0, 100),
+                        ],
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                install_cloud_hooks(
+                    profile_root=tmp,
+                    account_tag="cookie-only",
+                    transport_mode="native",
+                    native_sidecar_url=sidecar_url,
+                    native_sidecar_token="t-boot",
+                )
+                ctrl = CloudGameController.__new__(CloudGameController)
+                ctrl.driver = None
+                ctrl._webkit_session = None
+                ctrl._exit_cleanup_registered = True
+                ctrl.cfg = mock.MagicMock(browser_type="chromium")
+                ctrl.logger = logging.getLogger("test.cookie_hook")
+
+                def fake_bootstrap(self_client, method, url, headers, body, timeout):
+                    if url.endswith("/webVerifyForGame"):
+                        return {
+                            "retcode": 0,
+                            "data": {"user_info": {"aid": "889900"}, "token": {"token": "gt_hook"}},
+                        }
+                    if url.endswith("/combo/granter/login/v2/login"):
+                        return {
+                            "retcode": 0,
+                            "data": {
+                                "open_id": "889900",
+                                "combo_token": "bootstrapped_ct",
+                                "data": '{"guest":false}',
+                            },
+                        }
+                    raise AssertionError(url)
+
+                with mock.patch.object(
+                    MihoyoStarRailCloudHttpClient,
+                    "_default_http_request",
+                    new=fake_bootstrap,
+                ):
+                    self.assertTrue(ctrl.start_game_process(headless=True))
+                self.assertTrue(ctrl._native_mode_active)
+                self.assertEqual(ctrl._native_http_client.open_id, "889900")
+                self.assertEqual(ctrl._native_http_client.combo_token, "bootstrapped_ct")
+                self.assertEqual(ctrl._native_http_client.device_id, "dev-hook-uuid")
         finally:
             srv.shutdown()
             srv.server_close()

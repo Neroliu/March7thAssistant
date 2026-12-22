@@ -292,6 +292,8 @@ def install_cloud_hooks(
     """Patch CloudGameController in memory without modifying upstream module/game/cloud.py."""
     from module.game.cloud import CloudGameController
     from plugins.headless_server.native_stream import (
+        DEFAULT_SR_CG_SDK_VERSION,
+        DEFAULT_SR_TERMINAL_TYPE,
         MihoyoStarRailCloudHttpClient,
         NativeCloudInput,
         NativeStreamClient,
@@ -428,9 +430,18 @@ def install_cloud_hooks(
             )
             ctrl._native_http_client = http_client
         if not http_client.has_credentials():
+            try:
+                http_client.ensure_credentials(persist=True)
+            except Exception as exc:
+                logger.warning(
+                    "Native auth bootstrap from Chromium cookies failed for account '%s': %s",
+                    cfg_map.get("account_tag", "default"),
+                    exc,
+                )
+        if not http_client.has_credentials():
             logger.warning(
                 "Native transport mode requested for account '%s', but no persisted miHoYo combo_token/open_id "
-                "was found; falling back to browser mode",
+                "or valid browser cookies were found; falling back to browser mode",
                 cfg_map.get("account_tag", "default"),
             )
             ctrl._native_mode_active = False
@@ -885,7 +896,7 @@ def install_cloud_hooks(
                     resolution="1920x1080",
                     fps=30,
                     codec_type=1,
-                    lang="zh-CN",
+                    lang="zh-cn",
                     use_paid_time=use_paid,
                     max_queue_seconds=max_queue_min * 60,
                     stop_check=pause_ctl.checkpoint,
@@ -899,6 +910,14 @@ def install_cloud_hooks(
                     height=1080,
                     enable_audio=False,
                     combo_login_result=http_client.combo_login_result,
+                    aid=http_client.aid or http_client.open_id,
+                    sdk_version=DEFAULT_SR_CG_SDK_VERSION,
+                    terminal_type=DEFAULT_SR_TERMINAL_TYPE,
+                    device_id=http_client.device_id,
+                    app_id=http_client.app_id,
+                    channel_id=http_client.channel_id,
+                    open_id=http_client.open_id,
+                    combo_token=http_client.combo_token,
                     auto_accept_agreement=True,
                 )
                 stream.wait_streaming(timeout=60.0, stop_check=pause_ctl.checkpoint)

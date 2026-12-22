@@ -285,9 +285,20 @@ def install_cloud_hooks(
     cloud_url: str = "",
     headless: bool = True,
     quota_file: str = "",
+    transport_mode: str | None = None,
+    native_sidecar_url: str | None = None,
+    native_sidecar_token: str | None = None,
 ) -> dict[str, Any]:
     """Patch CloudGameController in memory without modifying upstream module/game/cloud.py."""
     from module.game.cloud import CloudGameController
+    from plugins.headless_server.native_stream import (
+        MihoyoStarRailCloudHttpClient,
+        NativeCloudInput,
+        NativeStreamClient,
+        probe_sidecar_health,
+        resolve_sidecar_config,
+        resolve_transport_mode,
+    )
 
     if cdp_url is not None:
         eff_cdp = cdp_url.strip()
@@ -304,6 +315,32 @@ def install_cloud_hooks(
     eff_cloud_url = (cloud_url or os.environ.get("M7A_CLOUD_URL") or CloudGameController.GAME_URL).strip()
     eff_quota_file = (quota_file or os.environ.get("M7A_QUOTA_FILE") or "").strip()
 
+    requested_transport = resolve_transport_mode(transport_mode)
+    eff_sidecar_url, eff_sidecar_token = resolve_sidecar_config(native_sidecar_url, native_sidecar_token)
+    native_active = False
+    native_fallback_reason = ""
+    effective_transport = "browser"
+    sidecar_health: dict[str, Any] | None = None
+
+    if requested_transport == "native":
+        if not eff_sidecar_url:
+            native_fallback_reason = "CGM_NATIVE_SIDECAR_URL 未配置"
+            logger.warning(
+                "Native transport mode requested, but CGM_NATIVE_SIDECAR_URL is empty; falling back to browser mode"
+            )
+        else:
+            sidecar_health = probe_sidecar_health(eff_sidecar_url, token=eff_sidecar_token, timeout=2.0)
+            if sidecar_health is None:
+                native_fallback_reason = f"cgm-webrtc sidecar 不可达 ({eff_sidecar_url}/health)"
+                logger.warning(
+                    "Native transport mode requested, but cgm-webrtc sidecar at %s/health is unreachable; "
+                    "falling back to browser mode",
+                    eff_sidecar_url,
+                )
+            else:
+                native_active = True
+                effective_transport = "native"
+
     _HOOK_LOCK_STATE["zero_duration_triggered"] = False
     _HOOK_LOCK_STATE["config"] = {
         "cdp_url": eff_cdp,
@@ -315,6 +352,13 @@ def install_cloud_hooks(
         "cloud_url": eff_cloud_url,
         "headless": bool(headless),
         "quota_file": eff_quota_file,
+        "transport_mode": requested_transport,
+        "effective_transport_mode": effective_transport,
+        "native_active": native_active,
+        "native_fallback_reason": native_fallback_reason,
+        "native_sidecar_url": eff_sidecar_url,
+        "native_sidecar_token": eff_sidecar_token,
+        "native_sidecar_health": sidecar_health or {},
     }
 
     if eff_cloud_url:
@@ -325,6 +369,10 @@ def install_cloud_hooks(
 
     orig_prepare = CloudGameController._prepare_browser_and_driver
     orig_connect = CloudGameController._connect_or_create_browser
+    orig_start_process = CloudGameController.start_game_process
+    orig_connect_running = CloudGameController.connect_to_running_game
+    orig_is_session_active = CloudGameController.is_session_active
+    orig_is_in_game = CloudGameController.is_in_game
     orig_stop = CloudGameController.stop_game
     orig_close_all = CloudGameController.close_all_m7a_browser
     orig_get_args = CloudGameController._get_browser_arguments
@@ -332,10 +380,20 @@ def install_cloud_hooks(
     orig_release_attached = CloudGameController._release_attached_driver
     orig_get_playtime = CloudGameController._get_remaining_playtime
     orig_enter_cloud = CloudGameController.enter_cloud_game
+    orig_take_screenshot = CloudGameController.take_screenshot
+    orig_capture_frame = CloudGameController.capture_frame
+    orig_get_input_handler = CloudGameController.get_input_handler
+    orig_copy = CloudGameController.copy
+    orig_change_auto_battle = CloudGameController.change_auto_battle
+    orig_dismiss_overlays = CloudGameController.dismiss_web_overlays
 
     _HOOK_LOCK_STATE["originals"] = {
         "_prepare_browser_and_driver": orig_prepare,
         "_connect_or_create_browser": orig_connect,
+        "start_game_process": orig_start_process,
+        "connect_to_running_game": orig_connect_running,
+        "is_session_active": orig_is_session_active,
+        "is_in_game": orig_is_in_game,
         "stop_game": orig_stop,
         "close_all_m7a_browser": orig_close_all,
         "_get_browser_arguments": orig_get_args,
@@ -343,7 +401,79 @@ def install_cloud_hooks(
         "_release_attached_driver": orig_release_attached,
         "_get_remaining_playtime": orig_get_playtime,
         "enter_cloud_game": orig_enter_cloud,
+        "take_screenshot": orig_take_screenshot,
+        "capture_frame": orig_capture_frame,
+        "get_input_handler": orig_get_input_handler,
+        "copy": orig_copy,
+        "change_auto_battle": orig_change_auto_battle,
+        "dismiss_web_overlays": orig_dismiss_overlays,
     }
+
+    def _is_native_configured() -> bool:
+        cfg_map = _HOOK_LOCK_STATE["config"]
+        return bool(cfg_map.get("native_active")) and bool(cfg_map.get("native_sidecar_url"))
+
+    def _is_ctrl_native(ctrl: Any) -> bool:
+        return bool(getattr(ctrl, "_native_mode_active", False))
+
+    def _init_native_clients(ctrl: Any) -> bool:
+        cfg_map = _HOOK_LOCK_STATE["config"]
+        if not _is_native_configured():
+            return False
+        http_client = getattr(ctrl, "_native_http_client", None)
+        if http_client is None:
+            http_client = MihoyoStarRailCloudHttpClient(
+                profile_root=cfg_map.get("profile_root", ""),
+                account_tag=cfg_map.get("account_tag", "default"),
+            )
+            ctrl._native_http_client = http_client
+        if not http_client.has_credentials():
+            logger.warning(
+                "Native transport mode requested for account '%s', but no persisted miHoYo combo_token/open_id "
+                "was found; falling back to browser mode",
+                cfg_map.get("account_tag", "default"),
+            )
+            ctrl._native_mode_active = False
+            return False
+        stream_client = getattr(ctrl, "_native_stream_client", None)
+        if stream_client is None:
+            stream_client = NativeStreamClient(
+                cfg_map["native_sidecar_url"],
+                token=cfg_map.get("native_sidecar_token", ""),
+                width=1920,
+                height=1080,
+            )
+            ctrl._native_stream_client = stream_client
+        if stream_client.health(timeout=2.0) is None:
+            logger.warning(
+                "cgm-webrtc sidecar at %s/health became unreachable; falling back to browser mode",
+                cfg_map["native_sidecar_url"],
+            )
+            ctrl._native_mode_active = False
+            return False
+        ctrl._native_mode_active = True
+        if not getattr(ctrl, "_exit_cleanup_registered", False):
+            atexit.register(ctrl._clean_at_exit)
+            ctrl._exit_cleanup_registered = True
+        return True
+
+    def _close_native_session(ctrl: Any) -> None:
+        http_client = getattr(ctrl, "_native_http_client", None)
+        if http_client is not None and getattr(http_client, "active_ticket", ""):
+            try:
+                http_client.leave_dispatch_queue()
+            except Exception as exc:
+                logger.debug("leave_dispatch_queue during native cleanup failed: %s", exc)
+        stream_client = getattr(ctrl, "_native_stream_client", None)
+        if stream_client is not None:
+            try:
+                stream_client.close()
+            except Exception as exc:
+                logger.debug("NativeStreamClient.close() failed: %s", exc)
+        ctrl._native_stream_client = None
+        ctrl._native_http_client = None
+        ctrl._native_input_handler = None
+        ctrl._native_mode_active = False
 
     def hooked_prepare(self, browser_type: str, integrated: bool) -> tuple[str, str]:
         cfg_map = _HOOK_LOCK_STATE["config"]
@@ -519,6 +649,9 @@ def install_cloud_hooks(
         cleanup_webdriver_service(getattr(driver, "service", None))
 
     def hooked_clean_at_exit(self) -> None:
+        if _is_ctrl_native(self):
+            _close_native_session(self)
+            return
         cfg_map = _HOOK_LOCK_STATE["config"]
         if getattr(self, "_attached_external_cdp", False) or cfg_map.get("debugger_address"):
             # Always release chromedriver on process exit without killing BrowserHub's shared Chromium
@@ -528,6 +661,10 @@ def install_cloud_hooks(
         orig_clean_at_exit(self)
 
     def hooked_stop(self) -> bool:
+        if _is_ctrl_native(self):
+            _close_native_session(self)
+            self._preserve_browser_on_exit = True
+            return True
         cfg_map = _HOOK_LOCK_STATE["config"]
         if getattr(self, "_attached_external_cdp", False) or cfg_map.get("debugger_address"):
             from utils import paths
@@ -553,6 +690,111 @@ def install_cloud_hooks(
             self._preserve_browser_on_exit = True
             return True
         return orig_stop(self)
+
+    def hooked_start_game_process(self, headless=None, *, preserve_existing: bool = False) -> bool:
+        if _is_native_configured():
+            if _is_ctrl_native(self) and getattr(self, "_native_stream_client", None) is not None:
+                return True
+            if _init_native_clients(self):
+                self._headless_override = True if headless is None else bool(headless)
+                self._preserve_browser_on_exit = True
+                self.last_start_error = ""
+                if hasattr(self, "log_info"):
+                    self.log_info(
+                        f"已启用原生协议模式 (cgm-webrtc={_HOOK_LOCK_STATE['config'].get('native_sidecar_url')})，跳过浏览器启动"
+                    )
+                return True
+        return orig_start_process(self, headless=headless, preserve_existing=preserve_existing)
+
+    def hooked_connect_running(self) -> bool:
+        if _is_ctrl_native(self):
+            try:
+                return self.is_in_game()
+            except Exception:
+                return False
+        return orig_connect_running(self)
+
+    def hooked_is_session_active(self) -> bool:
+        if _is_ctrl_native(self):
+            stream = getattr(self, "_native_stream_client", None)
+            return bool(stream is not None and stream.is_connected())
+        return orig_is_session_active(self)
+
+    def hooked_is_in_game(self) -> bool:
+        if _is_ctrl_native(self):
+            from module.game.cloud_errors import CloudGameDisconnectedError
+
+            stream = getattr(self, "_native_stream_client", None)
+            if stream is None or not stream.session_id:
+                return False
+            st = stream.get_status()
+            state = str(st.get("state") or "").lower()
+            if state in ("ended", "error"):
+                detail = st.get("last_error") or st.get("ended_reason") or state
+                raise CloudGameDisconnectedError(f"原生云游戏会话已断开: {detail}")
+            return state == "streaming"
+        return orig_is_in_game(self)
+
+    def hooked_take_screenshot(self, crop=(0, 0, 1, 1), prefer_frame=True):
+        if _is_ctrl_native(self):
+            stream = getattr(self, "_native_stream_client", None)
+            if stream is None or not stream.is_connected():
+                return None
+            return stream.take_screenshot(crop=crop)
+        return orig_take_screenshot(self, crop=crop, prefer_frame=prefer_frame)
+
+    def hooked_capture_frame(self, crop=(0, 0, 1, 1), *, prefer_frame=True):
+        if _is_ctrl_native(self):
+            stream = getattr(self, "_native_stream_client", None)
+            if stream is None or not stream.is_connected():
+                return False
+            res = stream.capture_pil_image(crop=crop)
+            if res is None:
+                return False
+            img, (src_w, src_h) = res
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            expected_w = max(1, int(round(1920 * crop[2])))
+            expected_h = max(1, int(round(1080 * crop[3])))
+            if (src_w, src_h) != (1920, 1080) and (
+                abs(img.width - expected_w) > 2 or abs(img.height - expected_h) > 2
+            ):
+                from PIL import Image
+
+                img = img.resize((expected_w, expected_h), Image.Resampling.BILINEAR)
+                left = int(1920 * crop[0])
+                top = int(1080 * crop[1])
+            else:
+                left = int(src_w * crop[0])
+                top = int(src_h * crop[1])
+            return img, (left, top, img.width, img.height), 1
+        return orig_capture_frame(self, crop=crop, prefer_frame=prefer_frame)
+
+    def hooked_get_input_handler(self):
+        if _is_ctrl_native(self):
+            handler = getattr(self, "_native_input_handler", None)
+            stream = getattr(self, "_native_stream_client", None)
+            if handler is None or getattr(handler, "stream_client", None) is not stream:
+                handler = NativeCloudInput(stream, logger_obj=getattr(self, "logger", None))
+                self._native_input_handler = handler
+            return handler
+        return orig_get_input_handler(self)
+
+    def hooked_copy(self, text: str) -> None:
+        if _is_ctrl_native(self):
+            self._native_clipboard = str(text or "")
+            return
+        return orig_copy(self, text)
+
+    def hooked_change_auto_battle(self, status: bool) -> None:
+        if _is_ctrl_native(self):
+            return
+        return orig_change_auto_battle(self, status)
+
+    def hooked_dismiss_overlays(self) -> bool:
+        if _is_ctrl_native(self):
+            return False
+        return orig_dismiss_overlays(self)
 
     def hooked_close_all(self, *args: Any, **kwargs: Any) -> bool:
         if _HOOK_LOCK_STATE["config"].get("debugger_address"):
@@ -602,8 +844,90 @@ def install_cloud_hooks(
         return orig_get_playtime(self)
 
     def hooked_enter_cloud_game(self, *args: Any, **kwargs: Any):
-        from module.game.cloud_errors import CloudGameZeroDurationError
+        from module.game.cloud_errors import (
+            CloudGameQueueTimeoutError,
+            CloudGameZeroDurationError,
+        )
         from plugins.headless_server.cloud_bridge import make_exhausted_cloud_quota
+
+        if _is_native_configured() and not _is_ctrl_native(self) and getattr(self, "driver", None) is None:
+            _init_native_clients(self)
+
+        if _is_ctrl_native(self):
+            from utils.pause import pause_ctl
+
+            stream = getattr(self, "_native_stream_client", None)
+            http_client = getattr(self, "_native_http_client", None)
+            if stream is not None and stream.is_connected():
+                try:
+                    cur_st = stream.get_status()
+                    if str(cur_st.get("state") or "").lower() == "streaming":
+                        return "game_running"
+                except Exception:
+                    pass
+
+            if http_client is None or stream is None:
+                return False
+
+            q_file = _HOOK_LOCK_STATE["config"].get("quota_file") or os.environ.get("M7A_QUOTA_FILE") or ""
+
+            def _persist_native_quota(quota: dict[str, Any]) -> None:
+                self._last_cloud_quota = dict(quota)
+                if q_file:
+                    write_quota_file(q_file, quota)
+
+            cfg_obj = getattr(self, "cfg", None)
+            use_paid = bool(getattr(cfg_obj, "cloud_game_use_paid_time", False))
+            max_queue_min = int(getattr(cfg_obj, "cloud_game_max_queue_time", 60) or 60)
+
+            try:
+                sdk_params, _ = http_client.dispatch_and_wait(
+                    resolution="1920x1080",
+                    fps=30,
+                    codec_type=1,
+                    lang="zh-CN",
+                    use_paid_time=use_paid,
+                    max_queue_seconds=max_queue_min * 60,
+                    stop_check=pause_ctl.checkpoint,
+                    on_quota=_persist_native_quota,
+                )
+                stream.start_mihoyo_session(
+                    sdk_params,
+                    account_tag=_HOOK_LOCK_STATE["config"].get("account_tag", "default"),
+                    game_id="m7a",
+                    width=1920,
+                    height=1080,
+                    enable_audio=False,
+                    combo_login_result=http_client.combo_login_result,
+                    auto_accept_agreement=True,
+                )
+                stream.wait_streaming(timeout=60.0, stop_check=pause_ctl.checkpoint)
+                if hasattr(self, "log_info"):
+                    self.log_info("原生协议模式进入云游戏成功")
+                return True
+            except CloudGameZeroDurationError as exc:
+                _HOOK_LOCK_STATE["zero_duration_triggered"] = True
+                last_q = getattr(self, "_last_cloud_quota", None)
+                final_q = dict(last_q) if isinstance(last_q, dict) else make_exhausted_cloud_quota(str(exc))
+                final_q.update(
+                    {
+                        "checked": True,
+                        "has_pass": False,
+                        "remaining_minutes": 0,
+                        "remaining_text": "0分钟",
+                        "can_play": False,
+                        "exhausted": True,
+                    }
+                )
+                if q_file:
+                    write_quota_file(q_file, final_q)
+                raise
+            except CloudGameQueueTimeoutError:
+                raise
+            except Exception as exc:
+                if hasattr(self, "log_error"):
+                    self.log_error(f"原生协议模式进入云游戏失败: {exc}")
+                return False
 
         if getattr(self, "driver", None) is not None:
             try:
@@ -636,6 +960,10 @@ def install_cloud_hooks(
 
     CloudGameController._prepare_browser_and_driver = hooked_prepare
     CloudGameController._connect_or_create_browser = hooked_connect
+    CloudGameController.start_game_process = hooked_start_game_process
+    CloudGameController.connect_to_running_game = hooked_connect_running
+    CloudGameController.is_session_active = hooked_is_session_active
+    CloudGameController.is_in_game = hooked_is_in_game
     CloudGameController.stop_game = hooked_stop
     CloudGameController.close_all_m7a_browser = hooked_close_all
     CloudGameController._get_browser_arguments = hooked_get_args
@@ -643,10 +971,19 @@ def install_cloud_hooks(
     CloudGameController._release_attached_driver = hooked_release_attached_driver
     CloudGameController._get_remaining_playtime = hooked_get_remaining_playtime
     CloudGameController.enter_cloud_game = hooked_enter_cloud_game
+    CloudGameController.take_screenshot = hooked_take_screenshot
+    CloudGameController.capture_frame = hooked_capture_frame
+    CloudGameController.get_input_handler = hooked_get_input_handler
+    CloudGameController.copy = hooked_copy
+    CloudGameController.change_auto_battle = hooked_change_auto_battle
+    CloudGameController.dismiss_web_overlays = hooked_dismiss_overlays
 
     _HOOK_LOCK_STATE["installed"] = True
     logger.info(
-        "Installed CloudGameController hooks (cdp=%s, profile_root=%s, account=%s)",
+        "Installed CloudGameController hooks (transport=%s->%s, sidecar=%s, cdp=%s, profile_root=%s, account=%s)",
+        requested_transport,
+        effective_transport,
+        eff_sidecar_url or "disabled",
         eff_cdp or "disabled",
         eff_profile_root or "default",
         eff_account,

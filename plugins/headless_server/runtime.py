@@ -418,6 +418,8 @@ class HeadlessRuntime:
             "browser_path": detect_system_browser_path(str(cloud_cfg.get("browser_path") or "")),
             "driver_path": detect_system_driver_path(str(cloud_cfg.get("driver_path") or "")),
             "cdp_mode": self.cloud.is_cdp_mode(),
+            "transport_mode": str(cloud_cfg.get("transport_mode") or "browser"),
+            "native_sidecar_configured": bool(str(cloud_cfg.get("native_sidecar_url") or "").strip()),
             "cloud": self.get_cloud_status(live=False),
             "task": self.get_task_status(),
             "memory_used_mb": round(vm.used / (1024 * 1024), 1),
@@ -554,6 +556,15 @@ class HeadlessRuntime:
         # Task worker must always use task CDP (:9222), never the dedicated login CDP (:9223)
         env["M7A_LOGIN_CDP_URL"] = ""
         env["CGM_LOGIN_BROWSER_CDP_URL"] = ""
+        transport_mode = "native" if str(cloud_cfg.get("transport_mode") or "").strip().lower() == "native" else "browser"
+        env["M7A_TRANSPORT_MODE"] = transport_mode
+        env["CGM_TRANSPORT_MODE"] = transport_mode
+        sidecar_url = str(cloud_cfg.get("native_sidecar_url") or "").strip()
+        sidecar_token = str(cloud_cfg.get("native_sidecar_token") or "").strip()
+        env["M7A_NATIVE_SIDECAR_URL"] = sidecar_url
+        env["CGM_NATIVE_SIDECAR_URL"] = sidecar_url
+        env["M7A_NATIVE_SIDECAR_TOKEN"] = sidecar_token
+        env["CGM_NATIVE_SIDECAR_TOKEN"] = sidecar_token
         b_path = detect_system_browser_path(str(cloud_cfg.get("browser_path") or ""))
         d_path = detect_system_driver_path(str(cloud_cfg.get("driver_path") or ""))
         if b_path:
@@ -945,6 +956,9 @@ class HeadlessRuntime:
             cloud_url=str(cloud_cfg.get("url") or "https://sr.mihoyo.com/cloud"),
             headless=bool(cloud_cfg.get("headless", True)),
             quota_file=eff_quota_file,
+            transport_mode=str(cloud_cfg.get("transport_mode") or "browser"),
+            native_sidecar_url=str(cloud_cfg.get("native_sidecar_url") or ""),
+            native_sidecar_token=str(cloud_cfg.get("native_sidecar_token") or ""),
         )
         if not notify:
             install_no_notify_hook()
@@ -1040,6 +1054,16 @@ class HeadlessRuntime:
             try:
                 mod_game = sys.modules.get("module.game")
                 cg = getattr(mod_game, "cloud_game", None)
+                if getattr(cg, "_native_mode_active", False):
+                    stream = getattr(cg, "_native_stream_client", None)
+                    if stream is not None and stream.is_connected():
+                        jpg = stream.capture_jpeg(quality=65, width=1280)
+                        if jpg:
+                            tmp = preview_path.with_suffix(".tmp")
+                            tmp.write_bytes(jpg)
+                            os.replace(tmp, preview_path)
+                    stop_event.wait(timeout=3.0)
+                    continue
                 drv = getattr(cg, "driver", None)
                 if drv is not None:
                     io_lock = getattr(drv, "_m7a_io_lock", None)

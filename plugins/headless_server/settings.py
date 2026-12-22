@@ -49,6 +49,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "profile_root": "browser_profiles",
         "cdp_url": "",
         "login_cdp_url": "",
+        "transport_mode": "browser",
+        "native_sidecar_url": "",
+        "native_sidecar_token": "",
         "use_paid_time": False,
         "max_queue_time": 60,
         "login_timeout": 20,
@@ -73,6 +76,9 @@ _ORCHESTRATION_ENV_KEYS: tuple[tuple[str, str], ...] = (
     ("server", "access_token"),
     ("cloud", "cdp_url"),
     ("cloud", "login_cdp_url"),
+    ("cloud", "transport_mode"),
+    ("cloud", "native_sidecar_url"),
+    ("cloud", "native_sidecar_token"),
     ("cloud", "profile_root"),
     ("cloud", "browser_path"),
     ("cloud", "driver_path"),
@@ -145,6 +151,22 @@ class PluginSettingsStore:
             if raw_login_cdp is None:
                 raw_login_cdp = os.environ.get("CGM_LOGIN_BROWSER_CDP_URL", "")
             cloud["login_cdp_url"] = raw_login_cdp.strip()
+        if "M7A_TRANSPORT_MODE" in os.environ or "CGM_TRANSPORT_MODE" in os.environ:
+            raw_mode = os.environ.get("M7A_TRANSPORT_MODE")
+            if raw_mode is None or not raw_mode.strip():
+                raw_mode = os.environ.get("CGM_TRANSPORT_MODE", "")
+            norm_mode = raw_mode.strip().lower()
+            cloud["transport_mode"] = "native" if norm_mode == "native" else "browser"
+        if "M7A_NATIVE_SIDECAR_URL" in os.environ or "CGM_NATIVE_SIDECAR_URL" in os.environ:
+            raw_sidecar_url = os.environ.get("M7A_NATIVE_SIDECAR_URL")
+            if raw_sidecar_url is None:
+                raw_sidecar_url = os.environ.get("CGM_NATIVE_SIDECAR_URL", "")
+            cloud["native_sidecar_url"] = raw_sidecar_url.strip()
+        if "M7A_NATIVE_SIDECAR_TOKEN" in os.environ or "CGM_NATIVE_SIDECAR_TOKEN" in os.environ:
+            raw_sidecar_tok = os.environ.get("M7A_NATIVE_SIDECAR_TOKEN")
+            if raw_sidecar_tok is None:
+                raw_sidecar_tok = os.environ.get("CGM_NATIVE_SIDECAR_TOKEN", "")
+            cloud["native_sidecar_token"] = raw_sidecar_tok.strip()
         if os.environ.get("M7A_USE_PAID_TIME") is not None:
             cloud["use_paid_time"] = _env_bool("M7A_USE_PAID_TIME", False)
         elif os.environ.get("MARCH7TH_CLOUD_GAME_USE_PAID_TIME") is not None:
@@ -173,6 +195,9 @@ class PluginSettingsStore:
         tok = (data.get("server") or {}).get("access_token") or ""
         if tok:
             data["server"]["access_token"] = "***"
+        sidecar_tok = (data.get("cloud") or {}).get("native_sidecar_token") or ""
+        if sidecar_tok:
+            data["cloud"]["native_sidecar_token"] = "***"
         return data
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -196,6 +221,19 @@ class PluginSettingsStore:
                     cloud_patch.pop("cdp_url", None)
                 if "M7A_LOGIN_CDP_URL" in os.environ or "CGM_LOGIN_BROWSER_CDP_URL" in os.environ:
                     cloud_patch.pop("login_cdp_url", None)
+                if "M7A_TRANSPORT_MODE" in os.environ or "CGM_TRANSPORT_MODE" in os.environ:
+                    cloud_patch.pop("transport_mode", None)
+                elif "transport_mode" in cloud_patch:
+                    raw_tm = str(cloud_patch.get("transport_mode") or "").strip().lower()
+                    cloud_patch["transport_mode"] = "native" if raw_tm == "native" else "browser"
+                if "M7A_NATIVE_SIDECAR_URL" in os.environ or "CGM_NATIVE_SIDECAR_URL" in os.environ:
+                    cloud_patch.pop("native_sidecar_url", None)
+                if (
+                    cloud_patch.get("native_sidecar_token") == "***"
+                    or "M7A_NATIVE_SIDECAR_TOKEN" in os.environ
+                    or "CGM_NATIVE_SIDECAR_TOKEN" in os.environ
+                ):
+                    cloud_patch.pop("native_sidecar_token", None)
                 if os.environ.get("M7A_PROFILE_ROOT"):
                     cloud_patch.pop("profile_root", None)
                 if os.environ.get("M7A_BROWSER_PATH") or os.environ.get("MARCH7TH_BROWSER_PATH") or os.environ.get("CGM_BROWSER_PATH"):
@@ -216,6 +254,12 @@ class PluginSettingsStore:
             to_write.setdefault("cloud", {})["cdp_url"] = ""
         if "M7A_LOGIN_CDP_URL" in os.environ or "CGM_LOGIN_BROWSER_CDP_URL" in os.environ:
             to_write.setdefault("cloud", {})["login_cdp_url"] = ""
+        if "M7A_TRANSPORT_MODE" in os.environ or "CGM_TRANSPORT_MODE" in os.environ:
+            to_write.setdefault("cloud", {})["transport_mode"] = DEFAULT_SETTINGS["cloud"]["transport_mode"]
+        if "M7A_NATIVE_SIDECAR_URL" in os.environ or "CGM_NATIVE_SIDECAR_URL" in os.environ:
+            to_write.setdefault("cloud", {})["native_sidecar_url"] = ""
+        if "M7A_NATIVE_SIDECAR_TOKEN" in os.environ or "CGM_NATIVE_SIDECAR_TOKEN" in os.environ:
+            to_write.setdefault("cloud", {})["native_sidecar_token"] = ""
         if os.environ.get("M7A_PROFILE_ROOT"):
             to_write.setdefault("cloud", {})["profile_root"] = DEFAULT_SETTINGS["cloud"]["profile_root"]
         if os.environ.get("M7A_BROWSER_PATH") or os.environ.get("MARCH7TH_BROWSER_PATH") or os.environ.get("CGM_BROWSER_PATH"):

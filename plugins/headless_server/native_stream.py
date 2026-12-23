@@ -16,6 +16,7 @@ Implements:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import http.cookies
@@ -26,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import struct
 import tempfile
@@ -82,7 +84,7 @@ DEFAULT_SR_SYS_VERSION = "Windows 10"
 DEFAULT_SR_CPS = "pc_mihoyo"
 DEFAULT_SR_VENDOR_ID = "2"
 DEFAULT_SR_CG_SDK_VERSION = "6.2.0.25"
-DEFAULT_SR_TERMINAL_TYPE = 16
+DEFAULT_SR_TERMINAL_TYPE = 5  # proto.enumerate.ClientTerminalType.CTT_WEB_PC
 DEFAULT_SR_BIT_RATE = 5120000
 DEFAULT_SR_NET_STATE = 4
 DEFAULT_SR_SPEED_CLIENT_TYPE = 7
@@ -517,6 +519,204 @@ def encode_sdk_start_game_params(params: SdkStartGameParams) -> bytes:
         *(_encode_pb_string(23, s) for s in params.additional_game_control_channel_urls_ipv6),
     ]
     return b"".join(chunks)
+
+
+@dataclass
+class PingServerInfo:
+    """Decoded ``proto.common.PingSvrInfo`` from ``/dispatcher/api/listPingServer``."""
+
+    ping_server_id: int = 0
+    addr: str = ""
+    display_name: str = ""
+    region_id: str = ""
+    province_id: int = 0
+    isp_type: int = 0
+    node_id: str = ""
+    wss_url: str = ""
+    is_ipv6: bool = False
+
+
+def _decode_ping_svr_info_bytes(buf: bytes) -> PingServerInfo:
+    info = PingServerInfo()
+    pos = 0
+    length = len(buf)
+    while pos < length:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val, pos = _read_varint(buf, pos)
+            if field_num == 1:
+                info.ping_server_id = int(val)
+            elif field_num == 5:
+                info.province_id = val - (1 << 64) if (val & (1 << 63)) else int(val)
+            elif field_num == 6:
+                info.isp_type = int(val)
+            elif field_num == 9:
+                info.is_ipv6 = bool(val)
+        elif wire_type == 1:
+            if pos + 8 > length:
+                raise ValueError("Truncated 64-bit protobuf field in PingSvrInfo")
+            pos += 8
+        elif wire_type == 2:
+            size, pos = _read_varint(buf, pos)
+            end = pos + size
+            if end > length:
+                raise ValueError(f"Truncated PingSvrInfo field {field_num}")
+            text = buf[pos:end].decode("utf-8", errors="replace")
+            pos = end
+            if field_num == 2:
+                info.addr = text
+            elif field_num == 3:
+                info.display_name = text
+            elif field_num == 4:
+                info.region_id = text
+            elif field_num == 7:
+                info.node_id = text
+            elif field_num == 8:
+                info.wss_url = text
+        elif wire_type == 5:
+            if pos + 4 > length:
+                raise ValueError("Truncated 32-bit protobuf field in PingSvrInfo")
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type} on PingSvrInfo field {field_num}")
+    return info
+
+
+def decode_list_ping_svr_rsp(raw: bytes | bytearray | str) -> list[PingServerInfo]:
+    """Decode ``proto.msg.ListPingSvrRsp`` (repeated field 1: ``PingSvrInfo``) from bytes or base64 str."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return []
+        cleaned = cleaned.replace("-", "+").replace("_", "/")
+        pad = "=" * ((4 - len(cleaned) % 4) % 4)
+        buf = base64.b64decode(cleaned + pad)
+    elif isinstance(raw, (bytes, bytearray)):
+        buf = bytes(raw)
+    else:
+        raise TypeError(f"sdk_param must be bytes or base64 str, got {type(raw).__name__}")
+
+    items: list[PingServerInfo] = []
+    pos = 0
+    length = len(buf)
+    while pos < length:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            _, pos = _read_varint(buf, pos)
+        elif wire_type == 1:
+            if pos + 8 > length:
+                raise ValueError("Truncated 64-bit protobuf field in ListPingSvrRsp")
+            pos += 8
+        elif wire_type == 2:
+            size, pos = _read_varint(buf, pos)
+            end = pos + size
+            if end > length:
+                raise ValueError(f"Truncated ListPingSvrRsp field {field_num}")
+            chunk = buf[pos:end]
+            pos = end
+            if field_num == 1:
+                items.append(_decode_ping_svr_info_bytes(chunk))
+        elif wire_type == 5:
+            if pos + 4 > length:
+                raise ValueError("Truncated 32-bit protobuf field in ListPingSvrRsp")
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type} on ListPingSvrRsp field {field_num}")
+    return items
+
+
+def encode_list_ping_svr_rsp(items: list[PingServerInfo]) -> bytes:
+    """Serialize ``proto.msg.ListPingSvrRsp`` into protobuf wire bytes."""
+    out: list[bytes] = []
+    for item in items:
+        inner = b"".join(
+            [
+                _encode_pb_varint_field(1, item.ping_server_id),
+                _encode_pb_string(2, item.addr),
+                _encode_pb_string(3, item.display_name),
+                _encode_pb_string(4, item.region_id),
+                _encode_pb_varint_field(5, item.province_id),
+                _encode_pb_varint_field(6, item.isp_type),
+                _encode_pb_string(7, item.node_id),
+                _encode_pb_string(8, item.wss_url),
+                _encode_pb_varint_field(9, 1 if item.is_ipv6 else 0),
+            ]
+        )
+        out.append(_encode_varint((1 << 3) | 2) + _encode_varint(len(inner)) + inner)
+    return b"".join(out)
+
+
+def _extract_ping_server_host_port(svr: PingServerInfo) -> tuple[str, int] | None:
+    if svr.wss_url:
+        parsed = urllib.parse.urlparse(svr.wss_url.strip())
+        if parsed.hostname:
+            port = parsed.port or (80 if parsed.scheme.lower() in ("ws", "http") else 443)
+            return parsed.hostname, int(port)
+    if svr.addr:
+        parsed = urllib.parse.urlparse(f"tcp://{svr.addr.strip()}")
+        if parsed.hostname:
+            port = parsed.port or 443
+            return parsed.hostname, int(port)
+    return None
+
+
+def measure_ping_server_rtt_ms(
+    svr: PingServerInfo,
+    *,
+    fallback_rtt_ms: int = 20,
+    timeout: float = 1.5,
+) -> int:
+    """Measure quick TCP connect RTT (ms) to a ping server, falling back to ``fallback_rtt_ms``."""
+    target = _extract_ping_server_host_port(svr)
+    if target is None:
+        return int(fallback_rtt_ms)
+    host, port = target
+    start = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=max(0.2, float(timeout))):
+            elapsed_ms = int(round((time.monotonic() - start) * 1000.0))
+            return max(1, min(elapsed_ms, 5000))
+    except OSError:
+        return int(fallback_rtt_ms)
+
+
+def build_nodes_info_ping_payload(
+    ping_servers: list[PingServerInfo],
+    *,
+    rtt_by_server_id: dict[int, int] | None = None,
+    bandwidth: float | int = 50,
+    default_rtt_ms: int = 20,
+) -> dict[str, Any]:
+    """Build exact ``getNodesInfo`` ``node`` JSON object matching live ``sr web.js`` + ``cg-sdk``."""
+    results: list[dict[str, Any]] = []
+    for svr in ping_servers:
+        rtt_val = (
+            rtt_by_server_id[svr.ping_server_id]
+            if (rtt_by_server_id is not None and svr.ping_server_id in rtt_by_server_id and rtt_by_server_id[svr.ping_server_id] >= 0)
+            else int(default_rtt_ms)
+        )
+        results.append(
+            {
+                "ping_server_id": int(svr.ping_server_id),
+                "node_id": str(svr.node_id or ""),
+                "display_name": str(svr.display_name or ""),
+                "region_id": str(svr.region_id or ""),
+                "province_id": str(svr.province_id),
+                "isp_type": int(svr.isp_type),
+                "rtt": int(rtt_val),
+                "loss_rate": 0,
+                "jitter": 0,
+                "out_of_order": 0,
+            }
+        )
+    return {
+        "bandwidth": bandwidth,
+        "ping_results": results,
+    }
 
 
 # ── Wallet -> Unified cloud_quota Schema ────────────────────────────────────
@@ -1649,6 +1849,123 @@ class MihoyoStarRailCloudHttpClient:
         """``POST /dispatcher/api/statusCheck``."""
         return self._api_call("POST", "/dispatcher/api/statusCheck", body={"biz_key": self.game_biz})
 
+    def list_ping_server(self) -> list[PingServerInfo]:
+        """``POST /dispatcher/api/listPingServer`` matching live ``sr web.js`` ``ee()``."""
+        try:
+            platform = int(self.client_type)
+        except (TypeError, ValueError):
+            platform = int(DEFAULT_SR_CLIENT_TYPE)
+        data = self._api_call(
+            "POST",
+            "/dispatcher/api/listPingServer",
+            body={
+                "biz_key": self.game_biz,
+                "ext_data": json.dumps({"platform": platform}, ensure_ascii=False, separators=(",", ":")),
+            },
+        )
+        return self.parse_ping_servers_response(data)
+
+    @staticmethod
+    def parse_ping_servers_response(data: dict[str, Any] | None) -> list[PingServerInfo]:
+        """Extract ``PingServerInfo`` list from ``sdk_param`` protobuf or JSON ``ping_svr`` array."""
+        if not isinstance(data, dict):
+            return []
+        sdk_param = data.get("sdk_param")
+        if isinstance(sdk_param, str) and sdk_param.strip():
+            try:
+                decoded = decode_list_ping_svr_rsp(sdk_param)
+                if decoded:
+                    return decoded
+            except Exception as exc:
+                logger.debug("Failed decoding listPingServer sdk_param protobuf: %s", exc)
+
+        raw_list = data.get("ping_svr") or data.get("ping_svr_infos") or data.get("list")
+        if not isinstance(raw_list, list):
+            return []
+        items: list[PingServerInfo] = []
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            info = PingServerInfo(
+                ping_server_id=int(_safe_int(entry.get("ping_server_id"), 0) or 0),
+                addr=str(entry.get("addr") or ""),
+                display_name=str(entry.get("display_name") or ""),
+                region_id=str(entry.get("region_id") or ""),
+                province_id=int(_safe_int(entry.get("province_id"), 0) or 0),
+                isp_type=int(_safe_int(entry.get("isp_type"), 0) or 0),
+                node_id=str(entry.get("node_id") or ""),
+                wss_url=str(entry.get("wss_url") or ""),
+                is_ipv6=bool(entry.get("is_ipv6", False)),
+            )
+            if info.node_id or info.ping_server_id or info.wss_url:
+                items.append(info)
+        return items
+
+    def measure_ping_servers(
+        self,
+        ping_servers: list[PingServerInfo],
+        *,
+        measure_rtt: bool | None = None,
+        fallback_rtt_ms: int = 20,
+        timeout: float = 1.5,
+    ) -> dict[int, int]:
+        """Measure RTT for each ping server concurrently; defaults to offline fallback under mock http_requester."""
+        if not ping_servers:
+            return {}
+        do_measure = (self._http_requester is None) if measure_rtt is None else bool(measure_rtt)
+        if not do_measure:
+            return {s.ping_server_id: int(fallback_rtt_ms) for s in ping_servers}
+
+        results: dict[int, int] = {}
+        max_workers = min(8, max(1, len(ping_servers)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_map = {
+                pool.submit(
+                    measure_ping_server_rtt_ms,
+                    svr,
+                    fallback_rtt_ms=fallback_rtt_ms,
+                    timeout=timeout,
+                ): svr.ping_server_id
+                for svr in ping_servers
+            }
+            for fut, svr_id in fut_map.items():
+                try:
+                    results[svr_id] = int(fut.result(timeout=timeout + 1.0))
+                except Exception:
+                    results[svr_id] = int(fallback_rtt_ms)
+        return results
+
+    @staticmethod
+    def select_fallback_node_from_ping_servers(
+        ping_servers: list[PingServerInfo],
+        rtt_by_server_id: dict[int, int] | None = None,
+        *,
+        default_rtt_ms: int = 20,
+    ) -> dict[str, Any] | None:
+        """Select lowest-RTT ping server with non-empty ``node_id`` when ``getNodesInfo`` fails or returns empty."""
+        candidates = [s for s in ping_servers if str(s.node_id or "").strip()]
+        if not candidates:
+            return None
+
+        def _rtt(s: PingServerInfo) -> int:
+            if rtt_by_server_id is not None and s.ping_server_id in rtt_by_server_id and rtt_by_server_id[s.ping_server_id] >= 0:
+                return int(rtt_by_server_id[s.ping_server_id])
+            return int(default_rtt_ms)
+
+        best = min(candidates, key=_rtt)
+        best_node_id = str(best.node_id).strip()
+        region_ids: list[str] = []
+        for s in ping_servers:
+            if str(s.node_id or "").strip() == best_node_id:
+                rid = str(s.region_id or "").strip()
+                if rid and rid not in region_ids:
+                    region_ids.append(rid)
+        return {
+            "node_id": best_node_id,
+            "region_ids": region_ids,
+            "rtt": _rtt(best),
+        }
+
     def get_nodes_info(
         self,
         nodes: str | dict[str, Any] | None = None,
@@ -1920,8 +2237,32 @@ class MihoyoStarRailCloudHttpClient:
             stop_check()
         self.status_check()
 
-        nodes = self.get_nodes_info()
-        best = self.select_best_node(nodes)
+        ping_servers: list[PingServerInfo] = []
+        rtt_by_server_id: dict[int, int] = {}
+        node_payload: dict[str, Any] | str = ""
+        try:
+            ping_servers = self.list_ping_server()
+            if ping_servers:
+                rtt_by_server_id = self.measure_ping_servers(ping_servers)
+                node_payload = build_nodes_info_ping_payload(
+                    ping_servers,
+                    rtt_by_server_id=rtt_by_server_id,
+                    bandwidth=50,
+                    default_rtt_ms=20,
+                )
+        except Exception as exc:
+            logger.debug("listPingServer non-fatal failure, proceeding to getNodesInfo: %s", exc)
+
+        best: dict[str, Any] | None = None
+        try:
+            nodes = self.get_nodes_info(node_payload)
+            best = self.select_best_node(nodes)
+        except Exception as exc:
+            logger.warning("getNodesInfo failed (%s), falling back to listPingServer node", exc)
+
+        if not best or not str(best.get("node_id") or "").strip():
+            best = self.select_fallback_node_from_ping_servers(ping_servers, rtt_by_server_id)
+
         node_id = str((best or {}).get("node_id") or "")
         regions = list((best or {}).get("region_ids") or [])
 

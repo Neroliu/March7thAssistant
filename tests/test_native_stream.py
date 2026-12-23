@@ -55,12 +55,16 @@ from plugins.headless_server.native_stream import (
     MihoyoStarRailCloudHttpClient,
     NativeCloudInput,
     NativeStreamClient,
+    PingServerInfo,
     SdkStartGameParams,
     _encode_varint,
     build_cgmf_frame,
     build_combo_token_header,
+    build_nodes_info_ping_payload,
+    decode_list_ping_svr_rsp,
     decode_sdk_start_game_params,
     decrypt_chromium_cookie_value,
+    encode_list_ping_svr_rsp,
     encode_sdk_start_game_params,
     encrypt_chromium_v10_cookie,
     load_native_session,
@@ -339,7 +343,7 @@ class TestMihoyoSigningAndProtobuf(unittest.TestCase):
         self.assertEqual(sidecar_dict["game_token"], "gtoken-xyz")
         self.assertEqual(sidecar_dict["aid"], "100200300")
         self.assertEqual(sidecar_dict["sdk_version"], "6.2.0.25")
-        self.assertEqual(sidecar_dict["terminal_type"], 16)
+        self.assertEqual(sidecar_dict["terminal_type"], 5)
         self.assertEqual(sidecar_dict["sid"], "sid-998877")
         self.assertEqual(sidecar_dict["pod_id"], "pod-sh-42")
         self.assertEqual(sidecar_dict["game_svr_addr"], "203.0.113.10")
@@ -437,10 +441,74 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
         self.assertTrue(q_insuff_status["exhausted"])
         self.assertFalse(q_insuff_status["can_play"])
 
+    def _sample_list_ping_sdk_param_b64(self) -> str:
+        wire = encode_list_ping_svr_rsp(
+            [
+                PingServerInfo(
+                    ping_server_id=101,
+                    addr="198.51.100.11:443",
+                    display_name="华东-上海",
+                    region_id="1",
+                    province_id=310000,
+                    isp_type=1,
+                    node_id="node-a",
+                    wss_url="wss://ping-sh.example:443/ping",
+                    is_ipv6=False,
+                ),
+                PingServerInfo(
+                    ping_server_id=102,
+                    addr="198.51.100.12:443",
+                    display_name="华南-广州",
+                    region_id="2",
+                    province_id=440000,
+                    isp_type=2,
+                    node_id="node-b",
+                    wss_url="wss://ping-gz.example:443/ping",
+                    is_ipv6=False,
+                ),
+            ]
+        )
+        return base64.b64encode(wire).decode("ascii")
+
+    def test_list_ping_svr_rsp_protobuf_and_ping_results_payload(self):
+        b64 = self._sample_list_ping_sdk_param_b64()
+        decoded = decode_list_ping_svr_rsp(b64)
+        self.assertEqual(len(decoded), 2)
+        self.assertEqual(decoded[0].ping_server_id, 101)
+        self.assertEqual(decoded[0].node_id, "node-a")
+        self.assertEqual(decoded[0].display_name, "华东-上海")
+        self.assertEqual(decoded[0].region_id, "1")
+        self.assertEqual(decoded[0].province_id, 310000)
+        self.assertEqual(decoded[0].isp_type, 1)
+        self.assertEqual(decoded[0].wss_url, "wss://ping-sh.example:443/ping")
+        self.assertFalse(decoded[0].is_ipv6)
+
+        payload = build_nodes_info_ping_payload(decoded, rtt_by_server_id={101: 15, 102: 32}, bandwidth=50)
+        self.assertEqual(payload["bandwidth"], 50)
+        self.assertEqual(len(payload["ping_results"]), 2)
+        first = payload["ping_results"][0]
+        self.assertEqual(
+            first,
+            {
+                "ping_server_id": 101,
+                "node_id": "node-a",
+                "display_name": "华东-上海",
+                "region_id": "1",
+                "province_id": "310000",
+                "isp_type": 1,
+                "rtt": 15,
+                "loss_rate": 0,
+                "jitter": 0,
+                "out_of_order": 0,
+            },
+        )
+        self.assertIsInstance(first["province_id"], str)
+
     def test_dispatch_queued_then_success_and_ack(self):
         calls: list[tuple[str, str, dict, dict | None]] = []
         poll_count = {"n": 0}
         sdk_b64 = self._sample_sdk_param_b64()
+        ping_sdk_b64 = self._sample_list_ping_sdk_param_b64()
 
         def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
             calls.append((method, url, headers, body))
@@ -457,9 +525,20 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 }
             if url.endswith("/dispatcher/api/statusCheck"):
                 return {"retcode": 0, "data": {"status": "OK"}}
+            if url.endswith("/dispatcher/api/listPingServer"):
+                assert body is not None
+                assert body["biz_key"] == "hkrpg_cn"
+                assert json.loads(body["ext_data"]) == {"platform": 16}
+                return {"retcode": 0, "data": {"sdk_param": ping_sdk_b64}}
             if url.endswith("/dispatcher/api/getNodesInfo"):
                 assert body is not None and body["speed_client_type"] == 7
-                assert isinstance(body["node"], str) and body["node"] == ""
+                assert isinstance(body["node"], str) and body["node"] != ""
+                parsed_node = json.loads(body["node"])
+                assert parsed_node["bandwidth"] == 50
+                assert len(parsed_node["ping_results"]) == 2
+                assert parsed_node["ping_results"][0]["ping_server_id"] == 101
+                assert parsed_node["ping_results"][0]["province_id"] == "310000"
+                assert parsed_node["ping_results"][0]["rtt"] == 20
                 return {
                     "retcode": 0,
                     "data": {
@@ -658,8 +737,68 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
             client.dispatch_and_wait()
         self.assertEqual(len(endpoints), 2)
 
+    def test_dispatch_falls_back_to_list_ping_server_when_get_nodes_info_fails(self):
+        sdk_b64 = self._sample_sdk_param_b64()
+        seen_verify: list[dict] = []
+        seen_dispatch: list[dict] = []
+
+        def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
+            if url.endswith("/gamer/api/login"):
+                return {"retcode": 0, "data": {}}
+            if url.endswith("/wallet/wallet/get"):
+                return {
+                    "retcode": 0,
+                    "data": {"coin": {"coin_num": 0}, "free_time": {"free_time": 30}, "play_card": {"remaining_sec": 0}},
+                }
+            if url.endswith("/dispatcher/api/statusCheck"):
+                return {"retcode": 0, "data": {}}
+            if url.endswith("/dispatcher/api/listPingServer"):
+                return {
+                    "retcode": 0,
+                    "data": {
+                        "ping_svr": [
+                            {
+                                "ping_server_id": 201,
+                                "node_id": "fallback-node-sh",
+                                "display_name": "上海节点",
+                                "region_id": "101",
+                                "province_id": 310000,
+                                "isp_type": 1,
+                                "wss_url": "wss://ping-fallback.example/ws",
+                            }
+                        ]
+                    },
+                }
+            if url.endswith("/dispatcher/api/getNodesInfo"):
+                return {"retcode": -110013, "message": "invalid node param"}
+            if url.endswith("/dispatcher/api/preDispatchVerify"):
+                assert body is not None
+                seen_verify.append(body)
+                return {"retcode": 0, "data": {"maintenance_info": None}}
+            if url.endswith("/dispatcher/api/paasDispatch"):
+                assert body is not None
+                seen_dispatch.append(body)
+                return {"retcode": 0, "data": {"result_code": "FINISHED", "finish_result": {"sdk_param": sdk_b64}}}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        client = MihoyoStarRailCloudHttpClient(
+            combo_token="ct-fb",
+            open_id="oi-fb",
+            device_id="dev-fb",
+            http_requester=fake_req,
+        )
+        sdk_params, _ = client.dispatch_and_wait()
+        self.assertEqual(sdk_params.sid, "sid-sr-1")
+        self.assertEqual(len(seen_verify), 1)
+        self.assertEqual(seen_verify[0]["node_id"], "fallback-node-sh")
+        self.assertEqual(seen_verify[0]["regions"], ["101"])
+        self.assertEqual(len(seen_dispatch), 1)
+        self.assertEqual(seen_dispatch[0]["node_id"], "fallback-node-sh")
+        self.assertEqual(seen_dispatch[0]["regions"], ["101"])
+
     def test_dispatch_queue_timeout_calls_leave_queue(self):
         left_tickets: list[str] = []
+        ping_sdk_b64 = self._sample_list_ping_sdk_param_b64()
 
         def fake_req(method: str, url: str, headers: dict, body: dict | None, timeout: float) -> dict:
             if url.endswith("/gamer/api/login"):
@@ -671,6 +810,8 @@ class TestMihoyoControlPlaneClient(unittest.TestCase):
                 }
             if url.endswith("/dispatcher/api/statusCheck"):
                 return {"retcode": 0, "data": {}}
+            if url.endswith("/dispatcher/api/listPingServer"):
+                return {"retcode": 0, "data": {"sdk_param": ping_sdk_b64}}
             if url.endswith("/dispatcher/api/getNodesInfo"):
                 return {"retcode": 0, "data": {"nodes": [{"node_id": "n1", "recommend": True}]}}
             if url.endswith("/dispatcher/api/preDispatchVerify"):
@@ -1126,7 +1267,7 @@ class TestNativeStreamClientAndInput(unittest.TestCase):
                 combo_login_result={"open_id": "42", "combo_token": "ct-42", "app_id": "8", "channel_id": "1"},
                 aid="42",
                 sdk_version="6.2.0.25",
-                terminal_type=16,
+                terminal_type=5,
             )
             self.assertEqual(created["session_id"], "sess-1")
             self.assertEqual(state.create_payloads[0]["game_id"], "m7a")
@@ -1135,7 +1276,7 @@ class TestNativeStreamClientAndInput(unittest.TestCase):
             self.assertEqual(mihoyo_payload["rtc_udp_port"], 12345)
             self.assertEqual(mihoyo_payload["aid"], "42")
             self.assertEqual(mihoyo_payload["sdk_version"], "6.2.0.25")
-            self.assertEqual(mihoyo_payload["terminal_type"], 16)
+            self.assertEqual(mihoyo_payload["terminal_type"], 5)
             self.assertEqual(mihoyo_payload["combo_login_result"]["open_id"], "42")
 
             st = client.wait_streaming(timeout=2.0, poll_interval=0.05)
@@ -1420,7 +1561,7 @@ class TestHooksSettingsAndRuntimeNativeMode(unittest.TestCase):
                 mihoyo_cfg = state.create_payloads[0]["mihoyo"]
                 self.assertEqual(mihoyo_cfg["aid"], "oi-live")
                 self.assertEqual(mihoyo_cfg["sdk_version"], "6.2.0.25")
-                self.assertEqual(mihoyo_cfg["terminal_type"], 16)
+                self.assertEqual(mihoyo_cfg["terminal_type"], 5)
                 self.assertEqual(mihoyo_cfg["combo_login_result"]["open_id"], "oi-live")
                 self.assertEqual(mihoyo_cfg["combo_login_result"]["combo_token"], "ct-live")
                 self.assertEqual(mihoyo_cfg["device_id"], "dev-live")

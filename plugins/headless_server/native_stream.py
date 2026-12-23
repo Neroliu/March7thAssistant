@@ -26,6 +26,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -86,12 +87,41 @@ DEFAULT_SR_VENDOR_ID = "2"
 DEFAULT_SR_CG_SDK_VERSION = "6.2.0.25"
 DEFAULT_SR_TERMINAL_TYPE = 5  # proto.enumerate.ClientTerminalType.CTT_WEB_PC
 DEFAULT_SR_BIT_RATE = 5120000
+DEFAULT_SR_BITRATE_MULTIPLIER = 1.875
 DEFAULT_SR_NET_STATE = 4
 DEFAULT_SR_SPEED_CLIENT_TYPE = 7
 DEFAULT_SR_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+def resolve_native_bit_rate(explicit: int | None = None) -> int:
+    """Resolve configurable miHoYo native video bit_rate (defaults to DEFAULT_SR_BIT_RATE)."""
+    for raw in (explicit, os.environ.get("M7A_NATIVE_BIT_RATE"), os.environ.get("CGM_NATIVE_BIT_RATE")):
+        if raw is not None and str(raw).strip():
+            try:
+                val = int(str(raw).strip())
+                return max(2_000_000, min(val, 20_000_000))
+            except ValueError:
+                continue
+    return DEFAULT_SR_BIT_RATE
+
+
+def resolve_native_bitrate_multiplier(explicit: float | None = None) -> float:
+    """Resolve configurable miHoYo Cmd=20039 bitrate multiplier (default 1.875)."""
+    for raw in (
+        explicit,
+        os.environ.get("M7A_NATIVE_BITRATE_MULTIPLIER"),
+        os.environ.get("CGM_NATIVE_BITRATE_MULTIPLIER"),
+    ):
+        if raw is not None and str(raw).strip():
+            try:
+                val = float(str(raw).strip())
+                return max(0.5, min(val, 4.0))
+            except ValueError:
+                continue
+    return DEFAULT_SR_BITRATE_MULTIPLIER
 
 # cgm-webrtc binary frame magic: "CGMF" (0x43 0x47 0x4D 0x46)
 CGMF_MAGIC_BE = b"CGMF"
@@ -353,6 +383,9 @@ class SdkStartGameParams:
         open_id: str = "",
         combo_token: str = "",
         auto_accept_agreement: bool = True,
+        cloud_data_path: str = "",
+        auto_enable_battle: bool = False,
+        bitrate_multiplier: float | None = None,
     ) -> dict[str, Any]:
         """Serialize into the exact ``mihoyo`` section expected by ``cgm-webrtc`` ``POST /api/sessions``."""
         ws_url = self.game_server_wss_url or (
@@ -364,6 +397,9 @@ class SdkStartGameParams:
         ctrl_url = self.game_control_channel_url or (
             self.additional_game_control_channel_urls[0] if self.additional_game_control_channel_urls else ""
         )
+        extra_ctrl_urls = [
+            u for u in self.additional_game_control_channel_urls if u and u != ctrl_url
+        ]
         combo_dict = dict(combo_login_result) if isinstance(combo_login_result, dict) else {}
         eff_open_id = str(open_id or combo_dict.get("open_id") or "")
         eff_aid = str(aid or combo_dict.get("aid") or eff_open_id or "")
@@ -386,6 +422,8 @@ class SdkStartGameParams:
             "combo_login_result": combo_dict,
             "auto_accept_agreement": bool(auto_accept_agreement),
         }
+        if extra_ctrl_urls:
+            payload["additional_control_channel_urls"] = extra_ctrl_urls
         if eff_device_id:
             payload["device_id"] = eff_device_id
         if eff_app_id:
@@ -396,6 +434,13 @@ class SdkStartGameParams:
             payload["open_id"] = eff_open_id
         if eff_combo_token:
             payload["combo_token"] = eff_combo_token
+        if cloud_data_path:
+            payload["cloud_data_path"] = str(cloud_data_path)
+        if auto_enable_battle:
+            payload["auto_enable_battle"] = True
+        eff_mul = resolve_native_bitrate_multiplier(bitrate_multiplier)
+        if eff_mul > 0:
+            payload["bitrate_multiplier"] = eff_mul
         return payload
 
 
@@ -1452,6 +1497,12 @@ class MihoyoStarRailCloudHttpClient:
         self.device_id = (device_id or str(loaded.get("device_id") or "")).strip() or str(uuid.uuid4())
         self.device_fp = (device_fp or str(loaded.get("device_fp") or "")).strip()
         self.channel_token = str(loaded.get("channel_token") or "").strip()
+        raw_passport_cookies = loaded.get("passport_cookies")
+        self.passport_cookies: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_passport_cookies.items() if k and v}
+            if isinstance(raw_passport_cookies, dict)
+            else {}
+        )
         eff_app_id = app_id if (app_id is not None and str(app_id).strip()) else loaded.get("app_id")
         self.app_id = str(eff_app_id or DEFAULT_SR_APP_ID).strip()
         eff_ch_id = channel_id if (channel_id is not None and str(channel_id).strip()) else loaded.get("channel_id")
@@ -1472,6 +1523,14 @@ class MihoyoStarRailCloudHttpClient:
         self.active_ticket: str = ""
         self.last_wallet: dict[str, Any] = {}
         self.last_cloud_quota: dict[str, Any] = make_empty_cloud_quota(supported=True)
+        self.last_queue_estimate: dict[str, Any] = {}
+        self._qr_ticket: str = ""
+        self._qr_url: str = ""
+        self._qr_lifecycle_id: str = ""
+        self._qr_cookies: dict[str, str] = {}
+        self._qr_png: bytes = b""
+        self._qr_status: str = ""
+        self._qr_created_at: float = 0.0
 
     def has_credentials(self) -> bool:
         return bool(self.combo_token and self.open_id)
@@ -1485,7 +1544,7 @@ class MihoyoStarRailCloudHttpClient:
         return root / self.account_tag
 
     def save_session(self) -> Path | None:
-        payload = {
+        payload: dict[str, Any] = {
             "combo_token": self.combo_token,
             "open_id": self.open_id,
             "aid": self.aid or self.open_id,
@@ -1496,6 +1555,8 @@ class MihoyoStarRailCloudHttpClient:
             "channel_token": self.channel_token,
             "combo_login_result": self.combo_login_result,
         }
+        if self.passport_cookies:
+            payload["passport_cookies"] = dict(self.passport_cookies)
         return save_native_session(
             payload,
             profile_root=self.profile_root,
@@ -1726,6 +1787,8 @@ class MihoyoStarRailCloudHttpClient:
         eff_cookies: dict[str, str]
         if cookies is not None:
             eff_cookies = {str(k): str(v) for k, v in cookies.items() if k and v}
+        elif self.passport_cookies and _has_passport_session_cookies(self.passport_cookies):
+            eff_cookies = dict(self.passport_cookies)
         else:
             pdir = Path(profile_dir).expanduser() if profile_dir else self._profile_dir()
             if pdir is None:
@@ -1756,6 +1819,8 @@ class MihoyoStarRailCloudHttpClient:
         if self._last_response_cookies:
             eff_cookies.update(self._last_response_cookies)
             cookie_header = format_cookie_header(eff_cookies)
+        if _has_passport_session_cookies(eff_cookies):
+            self.passport_cookies = dict(eff_cookies)
 
         user_info = verify_data.get("user_info") or verify_data.get("userInfo") or {}
         if not isinstance(user_info, dict):
@@ -1836,6 +1901,83 @@ class MihoyoStarRailCloudHttpClient:
     def login(self) -> dict[str, Any]:
         """``POST /gamer/api/login``."""
         return self._api_call("POST", "/gamer/api/login", body={})
+
+    def claim_reward_notifications(self) -> int:
+        """Auto-ACK unread popup free-playtime rewards (type=2, func_type=9, e.g. 600m version / 15m daily).
+
+        Non-fatal helper; returns total claimed free minutes (0 when none found or API unavailable).
+        """
+        claimed_minutes = 0
+        try:
+            data = self._api_call(
+                "GET",
+                "/gamer/api/listNotifications?status=NotificationStatusUnread&type=NotificationTypePopup&is_sort=true",
+            )
+        except Exception as exc:
+            logger.debug("listNotifications skipped: %s", exc)
+            return 0
+        items = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            notif_id = str(item.get("id") or "").strip()
+            if (
+                not notif_id
+                or item.get("status") != "NotificationStatusUnread"
+                or item.get("type") != "NotificationTypePopup"
+            ):
+                continue
+            try:
+                msg_obj = json.loads(str(item.get("msg") or ""))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(msg_obj, dict):
+                continue
+            num = _safe_int(msg_obj.get("num"), 0) or 0
+            msg_type = _safe_int(msg_obj.get("type"))
+            func_type = _safe_int(msg_obj.get("func_type"))
+            if msg_type == 2 and func_type == 9 and num > 0:
+                try:
+                    self._api_call("POST", "/gamer/api/ackNotification", body={"id": notif_id})
+                    claimed_minutes += num
+                    logger.info(
+                        "已自动领取云·星穹铁道免费时长通知: +%d分钟 (id=%s, msg=%s)",
+                        num,
+                        notif_id,
+                        str(msg_obj.get("msg") or ""),
+                    )
+                except Exception as exc:
+                    logger.debug("ackNotification(%s) failed: %s", notif_id, exc)
+        return claimed_minutes
+
+    @staticmethod
+    def parse_queue_estimate(verify_data: dict[str, Any] | None) -> dict[str, Any]:
+        """Extract normal & coin priority queue estimates from ``preDispatchVerify`` response."""
+        if not isinstance(verify_data, dict):
+            return {}
+
+        def _extract(q: Any) -> dict[str, Any] | None:
+            if not isinstance(q, dict):
+                return None
+            return {
+                "queue_type": q.get("queue_type"),
+                "queue_length": q.get("queue_length") if q.get("queue_length") is not None else q.get("queue_len"),
+                "queue_rank": q.get("queue_rank"),
+                "branch_queue_len": q.get("branch_queue_len"),
+                "waiting_time_min": q.get("waiting_time_min"),
+                "query_interval": q.get("query_interval"),
+            }
+
+        out: dict[str, Any] = {}
+        normal = _extract(verify_data.get("queue_info"))
+        coin = _extract(verify_data.get("prior_queue_info"))
+        if normal is not None:
+            out["normal"] = normal
+        if coin is not None:
+            out["coin"] = coin
+        return out
 
     def get_wallet(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """``GET /wallet/wallet/get`` -> returns ``(raw_wallet_data, cloud_quota)``."""
@@ -2227,6 +2369,10 @@ class MihoyoStarRailCloudHttpClient:
 
         if stop_check:
             stop_check()
+        self.claim_reward_notifications()
+
+        if stop_check:
+            stop_check()
         _, quota = self.get_wallet()
         if on_quota is not None:
             on_quota(quota)
@@ -2271,6 +2417,17 @@ class MihoyoStarRailCloudHttpClient:
         verify_data = self.pre_dispatch_verify(node_id=node_id, regions=regions)
         if verify_data.get("maintenance_info"):
             raise NativeStreamError(f"云·星穹铁道维护中: {verify_data.get('maintenance_info')}")
+        self.last_queue_estimate = self.parse_queue_estimate(verify_data)
+        if self.last_queue_estimate:
+            n_est = self.last_queue_estimate.get("normal") or {}
+            c_est = self.last_queue_estimate.get("coin") or {}
+            logger.info(
+                "云·星穹铁道队列预估: 普通队列人数=%s/预计%s分钟, 星云币优先队列人数=%s/预计%s分钟",
+                n_est.get("queue_length", "?"),
+                n_est.get("waiting_time_min", "?"),
+                c_est.get("queue_length", "?"),
+                c_est.get("waiting_time_min", "?"),
+            )
 
         # queue_type: "coin" = paid/priority queue when enabled and user has paid minutes; "" = standard
         has_paid = bool((quota.get("paid_minutes") or 0) > 0)
@@ -2284,6 +2441,7 @@ class MihoyoStarRailCloudHttpClient:
             resolution=resolution,
             fps=fps,
             codec_type=codec_type,
+            bit_rate=resolve_native_bit_rate(),
             lang=lang,
             queue_type=queue_type,
         )
@@ -2348,7 +2506,150 @@ class MihoyoStarRailCloudHttpClient:
         sdk_params = decode_sdk_start_game_params(raw_sdk_param)
         return sdk_params, quota
 
-    # ── Optional Pure-HTTP QR Login Helpers ─────────────────────────────────
+    # ── Optional Pure-HTTP Passport Web QR Login (Zero-Chromium) ────────────
+
+    def _build_passport_qr_headers(self, *, lifecycle_id: str, cookie_header: str = "") -> dict[str, str]:
+        headers = {
+            "User-Agent": DEFAULT_SR_USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "Origin": "https://user.mihoyo.com",
+            "Referer": "https://user.mihoyo.com/",
+            "x-rpc-app_id": self.passport_app_id,
+            "x-rpc-client_type": DEFAULT_SR_PASSPORT_CLIENT_TYPE,
+            "x-rpc-device_id": self.device_id,
+            "x-rpc-device_fp": self.device_fp,
+            "x-rpc-device_model": "Chrome%20131.0.0.0",
+            "x-rpc-device_name": "Chrome",
+            "x-rpc-device_os": "Windows%2010%2064-bit",
+            "x-rpc-game_biz": self.game_biz,
+            "x-rpc-language": "zh-cn",
+            "x-rpc-lifecycle_id": lifecycle_id,
+            "x-rpc-sdk_version": DEFAULT_SR_PASSPORT_SDK_VERSION,
+        }
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+        return headers
+
+    @staticmethod
+    def render_qr_png(qr_url: str) -> bytes:
+        """Render a QR code URL into PNG bytes using ``qrcode`` + ``Pillow``."""
+        import qrcode
+
+        qr = qrcode.QRCode(border=2, box_size=10)
+        qr.add_data(qr_url)
+        qr.make(fit=True)
+        buf = io.BytesIO()
+        qr.make_image(fill_color="black", back_color="white").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def passport_qr_create(self) -> dict[str, Any]:
+        """Create a pure-HTTP miHoYo Passport Web QR login ticket & PNG (no Chromium)."""
+        if not self.device_id:
+            self.device_id = str(uuid.uuid4())
+        if not self.device_fp:
+            self.device_fp = secrets.token_hex(7)[:13]
+        lifecycle_id = secrets.token_hex(5)
+        bootstrap_cookies = {
+            "_MHYUUID": self.device_id,
+            "DEVICEFP": self.device_fp,
+            "MIHOYO_LOGIN_PLATFORM_LIFECYCLE_ID": lifecycle_id,
+        }
+        headers = self._build_passport_qr_headers(
+            lifecycle_id=lifecycle_id,
+            cookie_header=format_cookie_header(bootstrap_cookies),
+        )
+        data = self._api_call(
+            "POST",
+            "/account/ma-cn-passport/web/createQRLogin",
+            body={},
+            base_url=self.passport_api_base,
+            include_auth=False,
+            base_headers=headers,
+        )
+        qr_url = str(data.get("url") or "").strip()
+        ticket = str(data.get("ticket") or "").strip()
+        if not qr_url or not ticket:
+            raise NativeStreamError(f"createQRLogin missing url/ticket: {data}")
+        if self._last_response_cookies:
+            bootstrap_cookies.update(self._last_response_cookies)
+        png_bytes = b""
+        try:
+            png_bytes = self.render_qr_png(qr_url)
+        except Exception as exc:
+            logger.warning("render_qr_png failed: %s", exc)
+        self._qr_ticket = ticket
+        self._qr_url = qr_url
+        self._qr_lifecycle_id = lifecycle_id
+        self._qr_cookies = bootstrap_cookies
+        self._qr_png = png_bytes
+        self._qr_status = "Created"
+        self._qr_created_at = time.time()
+        return {
+            "url": qr_url,
+            "ticket": ticket,
+            "status": "Created",
+            "png_bytes": png_bytes,
+        }
+
+    def passport_qr_poll(self, *, persist: bool = True) -> dict[str, Any]:
+        """Poll Passport Web QR status; on ``Confirmed``, bootstrap combo credentials & persist."""
+        if not self._qr_ticket:
+            return {"status": "None", "logged_in": False}
+        headers = self._build_passport_qr_headers(
+            lifecycle_id=self._qr_lifecycle_id or secrets.token_hex(5),
+            cookie_header=format_cookie_header(self._qr_cookies),
+        )
+        data = self._api_call(
+            "POST",
+            "/account/ma-cn-passport/web/queryQRLoginStatus",
+            body={"ticket": self._qr_ticket},
+            base_url=self.passport_api_base,
+            include_auth=False,
+            base_headers=headers,
+        )
+        if self._last_response_cookies:
+            self._qr_cookies.update(self._last_response_cookies)
+        status = str(data.get("status") or "Created")
+        self._qr_status = status
+        if status == "Confirmed":
+            self.bootstrap_from_browser_cookies(cookies=dict(self._qr_cookies), persist=persist)
+            if self.has_credentials():
+                try:
+                    self.login()
+                    self.claim_reward_notifications()
+                    self.get_wallet()
+                except Exception as exc:
+                    logger.debug("Post-QR login wallet refresh failed: %s", exc)
+            self._qr_ticket = ""
+            return {
+                "status": "Confirmed",
+                "logged_in": self.has_credentials(),
+                "aid": self.aid or self.open_id,
+                "cloud_quota": dict(self.last_cloud_quota),
+            }
+        return {"status": status, "logged_in": False}
+
+    def verify_native_login(self) -> tuple[bool, dict[str, Any]]:
+        """Check whether persisted native credentials or passport/Chromium cookies are currently valid."""
+        try:
+            if not self.has_credentials():
+                self.bootstrap_from_browser_cookies(persist=True)
+            if not self.has_credentials():
+                return False, make_empty_cloud_quota(supported=True)
+            try:
+                self.login()
+            except MihoyoCloudApiError as exc:
+                if exc.retcode == -100 and self.bootstrap_from_browser_cookies(persist=True):
+                    self.login()
+                else:
+                    return False, make_empty_cloud_quota(supported=True)
+            self.claim_reward_notifications()
+            _, quota = self.get_wallet()
+            return True, quota
+        except Exception as exc:
+            logger.debug("verify_native_login failed: %s", exc)
+            return False, make_empty_cloud_quota(supported=True)
 
     def qr_login_fetch(self) -> dict[str, Any]:
         """``POST /combo/panda/qrcode/fetch`` -> returns ``{"url", "ticket"}``."""
@@ -2532,6 +2833,9 @@ class NativeStreamClient:
         open_id: str = "",
         combo_token: str = "",
         auto_accept_agreement: bool = True,
+        cloud_data_path: str = "",
+        auto_enable_battle: bool = False,
+        bitrate_multiplier: float | None = None,
     ) -> dict[str, Any]:
         """Call ``POST /api/sessions`` to start a miHoYo Cloud WebRTC session."""
         if isinstance(sdk_params, SdkStartGameParams):
@@ -2546,6 +2850,9 @@ class NativeStreamClient:
                 open_id=open_id,
                 combo_token=combo_token,
                 auto_accept_agreement=auto_accept_agreement,
+                cloud_data_path=cloud_data_path,
+                auto_enable_battle=auto_enable_battle,
+                bitrate_multiplier=bitrate_multiplier,
             )
         elif isinstance(sdk_params, dict):
             mihoyo_cfg = dict(sdk_params)
@@ -2575,6 +2882,13 @@ class NativeStreamClient:
             if eff_combo_token:
                 mihoyo_cfg.setdefault("combo_token", eff_combo_token)
             mihoyo_cfg.setdefault("auto_accept_agreement", bool(auto_accept_agreement))
+            if cloud_data_path:
+                mihoyo_cfg.setdefault("cloud_data_path", str(cloud_data_path))
+            if auto_enable_battle:
+                mihoyo_cfg.setdefault("auto_enable_battle", True)
+            eff_mul = resolve_native_bitrate_multiplier(bitrate_multiplier)
+            if eff_mul > 0:
+                mihoyo_cfg.setdefault("bitrate_multiplier", eff_mul)
         else:
             raise TypeError("sdk_params must be SdkStartGameParams or dict")
 

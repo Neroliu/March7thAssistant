@@ -890,6 +890,18 @@ def install_cloud_hooks(
             cfg_obj = getattr(self, "cfg", None)
             use_paid = bool(getattr(cfg_obj, "cloud_game_use_paid_time", False))
             max_queue_min = int(getattr(cfg_obj, "cloud_game_max_queue_time", 60) or 60)
+            auto_battle_opt = True
+            try:
+                from utils.game_options import game_option_enabled
+
+                auto_battle_opt = bool(game_option_enabled(cfg_obj, "auto_battle_detect_enable"))
+            except Exception:
+                auto_battle_opt = True
+            cloud_data_path = ""
+            prof_root = _HOOK_LOCK_STATE["config"].get("profile_root", "")
+            acct_tag = _HOOK_LOCK_STATE["config"].get("account_tag", "default")
+            if prof_root:
+                cloud_data_path = str(resolve_account_profile_dir(prof_root, acct_tag) / "mihoyo_cloud_data.json")
 
             try:
                 sdk_params, _ = http_client.dispatch_and_wait(
@@ -904,7 +916,7 @@ def install_cloud_hooks(
                 )
                 stream.start_mihoyo_session(
                     sdk_params,
-                    account_tag=_HOOK_LOCK_STATE["config"].get("account_tag", "default"),
+                    account_tag=acct_tag,
                     game_id="m7a",
                     width=1920,
                     height=1080,
@@ -919,6 +931,8 @@ def install_cloud_hooks(
                     open_id=http_client.open_id,
                     combo_token=http_client.combo_token,
                     auto_accept_agreement=True,
+                    cloud_data_path=cloud_data_path,
+                    auto_enable_battle=auto_battle_opt,
                 )
                 stream.wait_streaming(timeout=60.0, stop_check=pause_ctl.checkpoint)
                 if hasattr(self, "log_info"):

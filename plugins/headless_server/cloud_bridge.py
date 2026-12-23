@@ -591,9 +591,36 @@ class CloudBrowserBridge:
         self._qr_updated_at: float = 0.0
         self._new_doc_script_ids: list[str] = []
         self._last_cloud_quota: dict[str, Any] | None = None
+        self._native_qr_client: Any = None
+        self._native_qr_account_tag: str = ""
+        self._native_qr_last_poll_at: float = 0.0
+        self._native_qr_last_status: str = ""
+        self._native_aid: str = ""
 
     def _cloud_cfg(self) -> dict[str, Any]:
         return dict(self.settings_store.get().get("cloud") or {})
+
+    def is_native_transport_mode(self) -> bool:
+        cfg = self._cloud_cfg()
+        raw = str(cfg.get("transport_mode") or os.environ.get("M7A_TRANSPORT_MODE") or os.environ.get("CGM_TRANSPORT_MODE") or "").strip().lower()
+        return raw == "native"
+
+    def _get_native_login_client_locked(self, account_tag: str | None = None) -> Any:
+        from plugins.headless_server.native_stream import MihoyoStarRailCloudHttpClient
+
+        cfg = self._cloud_cfg()
+        tag = sanitize_account_tag(account_tag or self._native_qr_account_tag or cfg.get("account_tag") or "default")
+        prof_root = str(cfg.get("profile_root") or "browser_profiles")
+        if self._native_qr_client is None or self._native_qr_account_tag != tag:
+            self._native_qr_client = MihoyoStarRailCloudHttpClient(
+                profile_root=prof_root,
+                account_tag=tag,
+            )
+            self._native_qr_account_tag = tag
+            self._account_tag = tag
+            self._native_qr_last_poll_at = 0.0
+            self._native_qr_last_status = ""
+        return self._native_qr_client
 
     def _cdp_url(self) -> str:
         """Return the task/primary shared browser CDP URL (e.g. :9222)."""
@@ -648,6 +675,8 @@ class CloudBrowserBridge:
     ) -> dict[str, Any]:
         """Connect to shared CDP browser (preferring login_cdp_url for login) or launch standalone Chromium."""
         with self._lock:
+            if self.is_native_transport_mode() and str(purpose or "login").strip().lower() == "login":
+                return self.login_open(force=False, account_tag=account_tag)
             cfg = self._cloud_cfg()
             tag = sanitize_account_tag(account_tag or cfg.get("account_tag") or "default")
             cdp_url = self.resolve_cdp_url(purpose=purpose)
@@ -910,6 +939,12 @@ class CloudBrowserBridge:
             self._qr_bytes = b""
             self._qr_link = ""
             self._qr_updated_at = 0.0
+            self._native_qr_last_status = ""
+            if self._native_qr_client is not None:
+                try:
+                    self._native_qr_client._qr_ticket = ""
+                except Exception:
+                    pass
             self._last_state = "stopped"
             self._last_cloud_quota = None
             return self.get_status(live=False)
@@ -1053,6 +1088,20 @@ class CloudBrowserBridge:
 
     def login_open(self, *, force: bool = False, timeout: float = 10.0, account_tag: str | None = None) -> dict[str, Any]:
         with self._lock:
+            if self.is_native_transport_mode():
+                client = self._get_native_login_client_locked(account_tag)
+                if force:
+                    client._qr_ticket = ""
+                    self._native_qr_last_status = ""
+                logged_in, quota = client.verify_native_login()
+                self._last_logged_in = bool(logged_in)
+                self._last_state = "signed_in_lobby" if logged_in else "login"
+                self._last_cloud_quota = dict(quota) if logged_in else None
+                self._native_aid = str(client.aid or client.open_id or "") if logged_in else ""
+                return self._merge_login_result(
+                    ok=True,
+                    message="已登录云·星穹铁道（原生协议）" if logged_in else "原生协议登录就绪，请扫码登录",
+                )
             self.start(account_tag=account_tag, navigate=True)
             if force:
                 try:
@@ -1073,6 +1122,69 @@ class CloudBrowserBridge:
 
     def login_status(self) -> dict[str, Any]:
         with self._lock:
+            if self.is_native_transport_mode() and not self.is_connected():
+                client = self._get_native_login_client_locked()
+                error_message = ""
+                qr_expired = False
+                qr_scanned = False
+                qr_visible = bool(getattr(client, "_qr_ticket", ""))
+                logged_in = bool(self._last_logged_in)
+                quota = dict(self._last_cloud_quota) if isinstance(self._last_cloud_quota, dict) else make_empty_cloud_quota()
+
+                if getattr(client, "_qr_ticket", ""):
+                    now = time.monotonic()
+                    if now - self._native_qr_last_poll_at >= 1.5:
+                        self._native_qr_last_poll_at = now
+                        try:
+                            poll = client.passport_qr_poll(persist=True)
+                            self._native_qr_last_status = str(poll.get("status") or "")
+                            if poll.get("logged_in"):
+                                logged_in = True
+                                self._last_logged_in = True
+                                self._last_state = "signed_in_lobby"
+                                self._native_aid = str(poll.get("aid") or client.aid or client.open_id or "")
+                                if isinstance(poll.get("cloud_quota"), dict):
+                                    quota = dict(poll["cloud_quota"])
+                                    self._last_cloud_quota = dict(quota)
+                                qr_visible = False
+                        except Exception as exc:
+                            error_message = str(exc)
+                    if not logged_in:
+                        st_code = self._native_qr_last_status
+                        qr_scanned = st_code == "Scanned"
+                        qr_expired = st_code in ("Expired", "Failed", "Disabled", "Cancel", "Cancelled")
+                elif not logged_in:
+                    logged_in, quota = client.verify_native_login()
+                    self._last_logged_in = bool(logged_in)
+                    self._last_state = "signed_in_lobby" if logged_in else "login"
+                    self._last_cloud_quota = dict(quota) if logged_in else None
+                    self._native_aid = str(client.aid or client.open_id or "") if logged_in else ""
+
+                stage = (
+                    "logged_in"
+                    if logged_in
+                    else ("qr_scanned" if qr_scanned else ("qr_expired" if qr_expired else ("qr_ready" if qr_visible else "login")))
+                )
+                return {
+                    "ok": True,
+                    "logged_in": logged_in,
+                    "stage": stage,
+                    "state": "signed_in_lobby" if logged_in else "login",
+                    "account_tag": self._account_tag,
+                    "aid": self._native_aid,
+                    "iframe_present": False,
+                    "qr_visible": qr_visible,
+                    "qr_expired": qr_expired,
+                    "qr_scanned": qr_scanned,
+                    "qr_available": bool(self._qr_bytes),
+                    "qr_link": self._qr_link,
+                    "captcha_required": False,
+                    "captcha": {"active": False, "box": None, "hint": ""},
+                    "cloud_quota": quota,
+                    "native_qr": True,
+                    "error_message": error_message or self._last_error,
+                }
+
             base = self.get_status(live=True)
             iframe_present = False
             qr_visible = False
@@ -1169,6 +1281,34 @@ class CloudBrowserBridge:
 
     def login_qrcode_start(self, *, timeout: float = 12.0, account_tag: str | None = None) -> dict[str, Any]:
         with self._lock:
+            if self.is_native_transport_mode():
+                client = self._get_native_login_client_locked(account_tag)
+                logged_in, quota = client.verify_native_login()
+                if logged_in:
+                    self._last_logged_in = True
+                    self._last_state = "signed_in_lobby"
+                    self._last_cloud_quota = dict(quota)
+                    self._native_aid = str(client.aid or client.open_id or "")
+                    st = self.login_status()
+                    return {"ok": True, "message": "账号已登录，无需扫码", **st}
+                try:
+                    qr = client.passport_qr_create()
+                    png_bytes = bytes(qr.get("png_bytes") or b"")
+                    if png_bytes:
+                        self._store_qr_bytes_locked(png_bytes)
+                    self._qr_link = str(qr.get("url") or self._qr_link or "")
+                    self._native_qr_last_status = "Created"
+                    self._native_qr_last_poll_at = time.monotonic()
+                    self._last_logged_in = False
+                    self._last_state = "login"
+                    self._last_error = ""
+                except Exception as exc:
+                    self._last_error = f"原生协议获取二维码失败: {exc}"
+                    return self._merge_login_result(ok=False, message=self._last_error)
+                res = self.login_status()
+                res["message"] = "原生协议二维码已就绪，请使用米游社 APP 扫描登录"
+                return res
+
             self.login_open(force=False, timeout=timeout, account_tag=account_tag)
             st = self.login_status()
             if st["logged_in"]:
@@ -1214,6 +1354,11 @@ class CloudBrowserBridge:
 
     def login_qrcode_refresh(self) -> dict[str, Any]:
         with self._lock:
+            if self.is_native_transport_mode():
+                client = self._get_native_login_client_locked()
+                client._qr_ticket = ""
+                self._native_qr_last_status = ""
+                return self.login_qrcode_start(account_tag=self._native_qr_account_tag or None)
             if not self.is_connected():
                 return self.login_qrcode_start()
             from selenium.webdriver.common.by import By

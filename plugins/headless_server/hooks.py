@@ -797,10 +797,10 @@ def install_cloud_hooks(
             return
         return orig_copy(self, text)
 
-    def hooked_change_auto_battle(self, status: bool) -> None:
+    def hooked_change_auto_battle(self, status: bool, **kwargs: Any) -> None:
         if _is_ctrl_native(self):
             return
-        return orig_change_auto_battle(self, status)
+        return orig_change_auto_battle(self, status, **kwargs)
 
     def hooked_dismiss_overlays(self) -> bool:
         if _is_ctrl_native(self):
